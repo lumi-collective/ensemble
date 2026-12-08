@@ -1,0 +1,44 @@
+name: Bug
+description: Something in the plugin, the scripts or the text does not work as documented.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest steps that show it. Do not paste secrets, tokens or private paths.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ensemble version
+      description: The version in `plugin/.claude-plugin/plugin.json`, or the release tag.
+    validations:
+      required: true
+  - type: input
+    id: claude
+    attributes:
+      label: Claude Code version
+      description: Output of `claude --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [macOS, Linux, Windows, Windows (WSL)]
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the hook tests
+      description: Optional. The last lines of `node ~/.claude/plugins/marketplaces/ensemble/tests/test-hooks.mjs` (in a clone, `node tests/test-hooks.mjs`) are enough.
+      render: text

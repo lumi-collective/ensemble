@@ -1,0 +1,60 @@
+name: A hook blocked a call that was fine
+description: A hook denied, nudged or stopped a call that was fine.
+body:
+  - type: dropdown
+    id: hook
+    attributes:
+      label: Which hook?
+      description: "The name after `ensemble` at the start of the message: `dod-gate` in `ensemble dod-gate: …`."
+      options:
+        - bmad-skill-residue
+        - code-review-reminder
+        - dod-gate
+        - format-on-edit
+        - memory-capture
+        - memory-lint
+        - method-sync-check
+        - model-guard
+        - playbook-hints
+        - refs-check
+        - secret-guard
+        - subagent-brief
+        - tool-contract
+        - I do not know
+    validations:
+      required: true
+  - type: textarea
+    id: message
+    attributes:
+      label: The message you saw
+      description: Paste the text the hook printed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: call
+    attributes:
+      label: The command or call it stopped
+      description: Remove secrets, tokens and private paths first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why was it fine?
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Your ENSEMBLE_* settings
+      description: The `env` keys you set, if any. Without them the defaults apply.
+      render: json
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [macOS, Linux, Windows, Windows (WSL)]
+    validations:
+      required: true

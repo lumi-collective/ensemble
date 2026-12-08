@@ -1,0 +1,21 @@
+{
+  "name": "ensemble",
+  "description": "The ensemble method for Claude Code: always-loaded directives, playbooks, hooks and skills.",
+  "owner": {
+    "name": "lumi collective"
+  },
+  "plugins": [
+    {
+      "name": "ensemble",
+      "source": "./plugin",
+      "description": "Directives, hooks and skills of the ensemble method.",
+      "category": "productivity",
+      "tags": [
+        "hooks",
+        "memory",
+        "workflow",
+        "guardrails"
+      ]
+    }
+  ]
+}

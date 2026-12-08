@@ -1,0 +1,40 @@
+{
+  "name": "ensemble",
+  "description": "A working method for Claude Code: always-loaded directives, playbooks, and hooks for memory capture and budget, a definition-of-done gate, a tooling contract, a secret guard, a model guard and a hot-core check. Starts enabled; every hook has an off switch.",
+  "author": {
+    "name": "lumi collective",
+    "url": "https://github.com/lumi-collective"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/lumi-collective/ensemble",
+  "repository": "https://github.com/lumi-collective/ensemble",
+  "keywords": [
+    "claude-code",
+    "hooks",
+    "memory",
+    "workflow",
+    "guardrails",
+    "definition-of-done"
+  ],
+  "defaultEnabled": true,
+  "network": {
+    "hosts": []
+  },
+  "engines": {
+    "claude-code": ">=2.1.271"
+  },
+  "userConfig": {
+    "profile": {
+      "type": "string",
+      "title": "Profile",
+      "description": "The always-loaded directives given at session start and to each sub-agent: light (the short form), full (the whole hot core) or off (none). It also sets the default of the memory-lint and refs-check hooks, on only in full, and of playbook-hints, on in light and full. An @…/CLAUDE.hot.md import line loads a second copy: delete it, or pick off to keep it as your own copy (off also drops the BMad rules and the playbook hints). ENSEMBLE_PROFILE and a project's .claude/ensemble.json win over this; this wins over ~/.claude/ensemble.json.",
+      "options": [
+        "light",
+        "full",
+        "off"
+      ],
+      "default": "light"
+    }
+  },
+  "version": "0.6.7"
+}
