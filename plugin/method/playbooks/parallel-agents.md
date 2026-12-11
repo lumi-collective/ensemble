@@ -1,11 +1,11 @@
 # Parallel-agent routing — portable playbook
 
 > When to fan out work across multiple agents vs. do it in a single agent / inline.
-> Project-agnostic. The concrete mechanism (a workflow orchestrator, a sub-agent tool,
-> a background task) is harness-specific — the project `CLAUDE.md` names the tool; this
-> playbook is the *decision*, not the API.
+> Project-agnostic. The tools are Claude Code's: the Agent tool for sub-agents, a dynamic workflow for a
+> scripted fan-out, and agent teams (experimental) for peers that coordinate. This playbook is the
+> *decision*, not the API.
 
-The core principle (`CLAUDE.core.md`): *spin up agents in parallel where multiple
+The core principle (core §Delegation): *spin up agents in parallel where multiple
 perspectives help.* That's the **what**; below is the **when**, so fan-out is used on
 purpose — not reflexively (it multiplies token cost) and not avoided when it would
 genuinely raise quality or cut wall-clock.
@@ -41,10 +41,10 @@ genuinely raise quality or cut wall-clock.
 - **Pipeline by default; barrier only when stage N needs *all* of stage N-1** (a dedup /
   merge across the whole set, an early-exit on the total, a cross-item comparison).
   Otherwise let each item flow through its stages independently.
-- **Brief the delta into each agent.** Spawned agents inherit the memory index and every
-  always-loaded rule, but no memory topic body and no path-scoped rule (`CLAUDE.core.md` → Memory,
-  measured 2026-09-08 and -11) — so give each the task + acceptance criteria, today's `file:line`
-  anchors and any access constraint, and NAME the rule or topic file rather than quoting it. A brief that re-pastes the house dilutes the task inside the ceremony.
+- **Brief the delta into each agent** (core §Delegation). No spawned agent gets a memory topic body, and a
+  path-scoped rule loads only once the agent works with a matching file. `Explore` and `Plan` also skip the
+  `CLAUDE.md` files, and the memory index can be missing. So give each the task + acceptance criteria, today's `file:line` anchors and any access constraint,
+  and NAME the rule or topic file rather than quoting it. A brief that re-pastes the house dilutes the task inside the ceremony.
 - **Reports come back as text.** Ask a review or workflow agent for its report as its final message; the main
   session writes the deliverable file.
 - **Scale the fleet to risk × value** (core §Proportionality): a couple of finders + a single
@@ -73,8 +73,7 @@ applying a transformation to K files), treat it as a pipeline — not a manual l
    - No leftover artifacts from the old state? (e.g. stale prefixes, old labels)
    - No unintended additive effects? (e.g. an "add label" step accumulating duplicate labels)
    
-   This pass catches defects that per-item agents miss — it found a real defect in practice
-   (an additive `--add-label` left 3 items with two conflicting labels after a 182-item retitle).
+   This pass catches defects that per-item agents miss.
 5. **Fix in the same pass** — when the verification pass finds a defect, correct it before
    reporting done; don't defer a known bad state.
 
@@ -115,7 +114,9 @@ these controls (scale them by Proportionality):
 - **Deterministic, token-free coordination.** Coordinate via a **file-based task ledger**
   (pending→in_progress→completed, claimed under a file lock) + deterministic scheduling — NOT an LLM
   "lead" burning tokens to babysit workers (agent-mediated coordination costs multiples, unverified, of an
-  independent setup). A small `tasks.json` + a lock helper, no daemon.
+  independent setup). In Claude Code a **dynamic workflow** is that: a script holds the loop, the branching and the
+  results, not an agent. **Agent teams** (experimental, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`) share a task list
+  with file-locked claims, but an agent leads them. Where neither runs, a small `tasks.json` + a lock helper, no daemon.
 - **Integrator / Janitor pre-merge gate.** Converge parallel output through ONE funnel: a single
   integrator merges each worktree/branch one at a time, runs the DoD gate (the Stop gate's checks) per
   branch, and resolves/serialises conflicts *before* anything reaches trunk. This is the gated-pre-push
@@ -123,9 +124,10 @@ these controls (scale them by Proportionality):
 
 ## Routing levers (single-agent, but worth naming)
 
-- **Plan-mode → accept clears context → implement.** For a multi-file / unfamiliar change, plan first;
-  accepting the plan starts implementation on a CLEAN window holding just the plan (a context-management
-  lever, not only an approval step). Skip plan mode for a one-sentence diff (Proportionality).
+- **Plan mode → accept → implement.** For a multi-file / unfamiliar change, plan first. Accepting the plan
+  continues in the same window; with the `showClearContextOnPlanAccept` setting on, the accept list also offers
+  to clear the planning context, so implementation starts from just the plan. Skip plan mode for a one-sentence
+  diff (Proportionality).
 - **`/goal` for unattended finish.** Set the stop condition to the project DoD (all gates green) and let
   the cheap per-turn evaluator drive iteration — but PAIR it with the deterministic Stop DoD gate (the
   evaluator is a transcript judge, weaker than a script that re-runs the checks). Reserve for the lean,
@@ -133,13 +135,10 @@ these controls (scale them by Proportionality):
 
 ## Native agent files (`.claude/agents/`)
 
-**Read the session's actual agent list before routing to a name.** Which native subagents the harness
-ships varies by harness version and by what is installed — a named agent is NOT a given, and naming one
-that is absent produces a silent no-route rather than an error. As of 2026-08-14 the reliably-present
+**Read the session's actual agent list before routing to a name** (core §Delegation). Claude Code's
 built-ins are **`Explore`** (read-only fan-out search), **`general-purpose`**, and **`Plan`**; use those
-for change-surface mapping and evidence-graded root-cause unless the list shows better. The method ships no
-agents: for review use an independent reviewer agent where the operator has one,
-otherwise a fresh general agent with the review brief; there is no `investigator` agent. Whatever exists, use it as-is — **don't re-ship a same-named duplicate** (it only name-collides).
+for change-surface mapping and evidence-graded root-cause unless the list shows better. Whatever else exists, use
+it as-is — **don't re-ship a same-named duplicate** (it only name-collides).
 If BMad is installed, its review skills give a deeper, layered pass: `bmad-code-review`, and `bmad-review` —
 which in current BMad subsumes the separate `bmad-review-*` / `bmad-editorial-review-*` skills as
 **lenses** (adversarial · edge-case · verification-gap · structure · prose). On an older install those
@@ -148,7 +147,7 @@ Add only **project-specific** agents in `.claude/agents/`,
 scoping each agent's `tools` to its role — read-only for analyst / PM / architect / reviewer,
 only the dev role gets Edit/Write; keep their `description` trigger-rich so routing actually picks them.
 
-## Rule block (paste into the project rules file, adapt the tool name)
+## Rule block (paste into the project rules file)
 
 ```
 - **Parallel-agent routing.** Fan work out to parallel agents when it decomposes into
@@ -156,6 +155,6 @@ only the dev role gets Edit/Write; keep their `description` trigger-rich so rout
   solution space, or is too large for one context; stay single-agent for a known lookup,
   tightly-sequential work, or a trivium. Scout the work-list inline first; pipeline by
   default (barrier only when a stage needs all prior results); give each agent task + AC +
-  the rule's name + `file:line` + access constraints (they inherit the index and always-loaded rules, not topic bodies — name, don't quote); scale the
-  fleet to risk × value and never silently cap coverage. (Concrete tool: {orchestrator}.)
+  the rule's name + `file:line` + access constraints (they get no topic bodies and can lack the memory index —
+  name, don't quote); scale the fleet to risk × value and never silently cap coverage.
 ```

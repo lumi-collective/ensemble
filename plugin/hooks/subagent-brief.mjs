@@ -5,27 +5,17 @@
 // skipped them and a custom agent got them on 2026-11-24, n = 1), so the hot core of the profile and the method folder line come from here (_hook-io.mjs hotCore, shared with
 // method-sync-check), for every type but a `fork`: it holds its parent's conversation, the session's copy included
 // (measured 2026-11-24 on 2.1.325). A sub-agent gets no memory topic body, and a path-scoped rule (one WITH `paths:`)
-// is only named, not loaded; one that believes it has those will not go and read them. So this names the missing
-// pieces, read from disk. Silent when there is neither a core to give nor a piece to name. Fail-silent throughout.
+// loads only once the agent works with a matching file; one that believes it has those will not go and read them. So this names the missing
+// pieces, read from disk. Its last sentence, who owns approvals and the tracker, goes to every sub-agent, even where
+// there is neither a core to give nor a piece to name. Fail-silent throughout.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { emitAdditionalContext, exitDrained, hookSetting, hotCore, PLAYBOOK_LIST, playbookHintsSetting, unnamed } from "./_hook-io.mjs";
+import { emitAdditionalContext, exitDrained, hookSetting, hotCore, PLAYBOOK_LIST, playbookHintsSetting, readPayload, unnamed } from "./_hook-io.mjs";
 import { resolveMemoryDir, resolveProjectRoot } from "./_resolve.mjs";
 
 if (hookSetting(import.meta.url) === "off") await exitDrained();
 
-let payload = {};
-try {
-  const raw = await new Promise((resolve) => {
-    let b = "";
-    process.stdin.on("data", (c) => (b += c));
-    process.stdin.on("end", () => resolve(b));
-    process.stdin.on("error", () => resolve(b));
-  });
-  payload = JSON.parse(raw.replace(/^\uFEFF/, "") || "{}");
-} catch {
-  process.exit(0);
-}
+const payload = await readPayload();
 if (payload?.hook_event_name !== "SubagentStart") process.exit(0);
 
 const root = resolveProjectRoot({ cwd: payload?.cwd, metaUrl: import.meta.url });
@@ -82,7 +72,7 @@ try {
   /* fail-silent */
 }
 
-const note =
+const missing =
   hasIndex || pathScoped.length
     ? "Not in your context, measured rather than assumed:" +
       (hasIndex
@@ -90,12 +80,14 @@ const note =
           `(\`<name>.md\` in ${memDir}); if the memory index is not in your context, read \`MEMORY.md\` in ${memDir}.`
         : "") +
       (pathScoped.length
-        ? ` These rule files are path-scoped and only named, not loaded — read the one for your area before ` +
-          `you work: ${named.join(", ")}${more ? `${named.length ? "," : ""} and ${more} more in .claude/rules/` : ""}.`
+        ? ` These rule files are path-scoped: not loaded until you work with a matching file — read the one for your ` +
+          `area before you work:${named.length ? ` ${named.join(", ")}` : ""}${more ? `${named.length ? "," : ""} and ${more} more in .claude/rules/` : ""}.`
         : "") +
-      " Never take a user-facing approval yourself: commit, push and any irreversible apply stay with " +
-      "whoever dispatched you."
+      " "
     : "";
-const context = [core && unnamed(core), pathLine, playbooks, note].filter(Boolean);
-if (context.length) emitAdditionalContext("SubagentStart", context);
+const note =
+  missing +
+  "Never take a user-facing approval yourself, and do not write the tracker: commit, push, any irreversible " +
+  "apply, the tracker and status updates stay with whoever dispatched you.";
+emitAdditionalContext("SubagentStart", [core && unnamed(core), pathLine, playbooks, note].filter(Boolean));
 process.exit(0);

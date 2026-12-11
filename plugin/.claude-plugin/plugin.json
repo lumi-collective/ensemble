@@ -16,6 +16,7 @@
     "guardrails",
     "definition-of-done"
   ],
+  "icon": "./.claude-plugin/icon.png",
   "defaultEnabled": true,
   "network": {
     "hosts": []
@@ -36,5 +37,5 @@
       "default": "light"
     }
   },
-  "version": "0.6.7"
+  "version": "0.7.0"
 }

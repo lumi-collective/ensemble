@@ -1,9 +1,11 @@
 name: ci
 
 on:
+  # A release commit is tested on its candidate branch before main moves to it, so a push to main runs nothing again.
   push:
-    branches: [main, "candidate/**"]
+    branches: ["candidate/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

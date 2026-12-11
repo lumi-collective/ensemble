@@ -32,7 +32,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { emitAdditionalContext, emitDeny, exitDrained, hookSetting } from "./_hook-io.mjs";
+import { emitAdditionalContext, emitDeny, exitDrained, hookSetting, readPayload } from "./_hook-io.mjs";
 
 const mode = hookSetting(import.meta.url, "warn", ["deny", "warn", "off"]);
 if (mode === "off") await exitDrained();
@@ -42,32 +42,23 @@ const APPROVAL = [
   ...new Set(String(process.env.ENSEMBLE_MODEL_GUARD_APPROVAL ?? "").split(",").map((s) => s.trim().toLowerCase()).filter((s) => /^[a-z0-9._-]+$/.test(s))),
 ];
 const ALIASES = new Set(["opus", "sonnet", "haiku", "fable", ...APPROVAL]);
-// The tier text, with the approval aliases from the list; `skip` leaves out the alias a message is already about.
+// The tier text, with the approval aliases from the list; `skip` leaves out the alias a message is already about, a
+// base tier included, so a deny never offers its own alias back.
+const BASE = [
+  ["haiku", "read-only sweeps and inventories"],
+  ["sonnet", "routine builds and docs against a clear spec"],
+  ["opus", "planning, design, risky builds and review"],
+];
 const tiers = (skip = "") => {
   const ask = APPROVAL.filter((a) => a !== skip);
   return (
-    "pick the tier by risk: haiku for read-only sweeps and inventories, sonnet for routine builds and docs against a " +
-    "clear spec, opus for planning, design, risky builds and review" +
+    `pick the tier by risk: ${BASE.filter(([a]) => a !== skip).map(([a, use]) => `${a} for ${use}`).join(", ")}` +
     (ask.length ? `; ${ask.join(" / ")} only after asking the user` : "")
   );
 };
 const TIERS = tiers();
 
-async function readStdin() {
-  return await new Promise((resolve) => {
-    let b = "";
-    process.stdin.on("data", (c) => (b += c));
-    process.stdin.on("end", () => resolve(b));
-    process.stdin.on("error", () => resolve(b));
-  });
-}
-
-let payload = {};
-try {
-  payload = JSON.parse((await readStdin()).replace(/^\uFEFF/, "") || "{}");
-} catch {
-  process.exit(0);
-}
+const payload = await readPayload();
 if (payload?.hook_event_name !== "PreToolUse") process.exit(0);
 const tool = String(payload?.tool_name ?? "");
 const input = payload?.tool_input ?? {};

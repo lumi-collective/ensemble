@@ -161,7 +161,15 @@ const isDir = (d) => {
   }
 };
 
+// One git call per folder and process: the switch, the contract and the hook itself each read the root, and in a
+// project with neither `.claude/` nor a CLAUDE.md every read would start a `git rev-parse` of its own.
+const toplevels = new Map();
 function gitToplevel(dir) {
+  if (!toplevels.has(dir)) toplevels.set(dir, askToplevel(dir));
+  return toplevels.get(dir);
+}
+
+function askToplevel(dir) {
   try {
     const r = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
@@ -275,7 +283,7 @@ export function resolveSibling({ metaUrl, cwd, sibling, requireFile } = {}) {
 }
 
 // Parse the project's tooling contract (`<root>/.claude/commands.json`): the blessed tools + `checks`
-// (lint/typecheck/test) + `format`, read by the DoD gate, the tool-contract deny hook and the format-on-edit
+// (lint/typecheck/test) + `format`, read by the DoD gate, the command-check deny hook and the format-on-edit
 // hook. Pass `root` when the caller already resolved it. Returns the parsed object, or null if absent/unreadable.
 export function readCommands({ root, metaUrl, cwd } = {}) {
   const r = root ?? resolveProjectRoot({ cwd, metaUrl });

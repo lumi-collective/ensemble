@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.7.0
+
+This release makes `dod-gate` stop weakened tests by default. It also closes more ways to read a secret by accident,
+merges two hooks into one and tells you what changed after an update.
+
+Breaking:
+
+- `dod-gate` now checks for weakened tests by default, in the `full` and `light` profiles. A turn can end with a new block. The block names a change that skips a test, removes or changes an assertion, adds a lint or type suppression, or weakens a `checks` entry.
+- If the change is right, Claude tells you why and runs the one command the block shows. The command records the finding in the repository's `.git/config`, and the same change then passes. To forget all of them, run `git config --local --unset-all ensemble.weakenAck`.
+- The check also blocks a change that turns an ensemble switch off or weaker in the project's `.claude/` files. It blocks when you make that change yourself too, until the same command records it.
+- To turn the check off, set `ENSEMBLE_DOD_TEST_WEAKEN=off` or use the profile `off`.
+- The old test-shrink check is gone. Its switches, `ENSEMBLE_DOD_TEST_SHRINK=on` and `DOD_TEST_SHRINK=1`, now turn the new check on. A test file that only gets shorter no longer blocks.
+
+The test-weaken check:
+
+- It measures from the commit the turn started from, so a weakening that Claude commits inside the turn is seen too. A `git pull` or a merge inside the turn also counts.
+- A finding that was already there when the turn or the sub-agent started does not block, so your uncommitted work passes. A sub-agent is not blocked by the main session's earlier change.
+- It reads Go, Rust, C# and Swift tests too. A test file moved out of the test folders also blocks.
+- Some ordinary work blocks, such as an edited assertion message or a deleted test. One command clears each case. [Configuration](https://github.com/lumi-collective/ensemble/blob/main/docs/configuration.md#the-test-weaken-check) lists the rules and their limits.
+
+Hooks:
+
+- One new hook, `command-check`, replaces `tool-contract` and `code-review-reminder`. Set it with `ENSEMBLE_COMMAND_CHECK`: `on` (the default) enforces the tooling contract, `all` adds the code-review reminder, `off` turns both off.
+- Deprecated: `ENSEMBLE_TOOL_CONTRACT`, `ENSEMBLE_CODE_REVIEW_REMINDER` and the `hooks` keys of the same names. They still work in this release, and the next release removes them. No new mode gives the reminder without the contract.
+- Between a project's two ensemble files, the stricter one now wins for the reminder too. So a local file that turned the reminder off no longer beats a shared file that turns it on. `ENSEMBLE_COMMAND_CHECK=on` still turns it off.
+- `playbook-hints` now also stops the first install or GitHub write run through `sudo`, `env`, `nice`, `nohup`, `timeout` or `xargs`, or after `!` or `then`.
+- The `dependency-versions` and `github-usage` hints now also ask Claude to check a change it has just made.
+- If `ENSEMBLE_MODEL_GUARD_APPROVAL` lists `opus` or `sonnet`, `model-guard` no longer offers that alias as another choice.
+- A hook no longer garbles a non-ASCII character in its input.
+
+Secrets:
+
+- `secret-guard` now denies a search of a known credential folder, such as `.ssh`, `.aws` or `.config/gh`. A search of a parent folder such as `~/.config` still passes.
+- It now denies `diff`, `sort` or `find … -exec cat` on a dotenv file, such as `diff .env .env.example`.
+- It now denies an environment dump or a dotenv read through `docker exec` or `kubectl exec`, such as `docker exec app env`.
+- It now denies `cat ~/.ssh/*` and `cat ~/.aws/{credentials,config}`. `cat ~/.ssh/*.pub` still passes.
+- It closes more shell forms, such as `sudo -uapp printenv`, `xargs -0I x cat .env`, a heredoc piped through `tee` into a shell, and an MCP call's `args` list.
+- `/ensemble:setup` now shows `permissions.deny` lines for your dotenv files, and you add them. It never writes a settings file.
+
+Updates and runtime:
+
+- After an update, the first session shows one line with the new version, and from the next update the old one too. Claude tells you what changes your work. A fresh install of 0.7.0 shows it once too.
+- For this, the plugin now keeps one small file in its data folder, `~/.claude/plugins/data/<id>/`, and ships its `CHANGELOG.md`.
+- If the hooks run on a Node.js older than 24, you now hear it at session start. `/ensemble:setup check` also checks the Node.js and Claude Code versions.
+
+README:
+
+- It now opens with a quick start. The details of the hooks and settings moved to [docs/configuration.md](https://github.com/lumi-collective/ensemble/blob/main/docs/configuration.md).
+
+Method text:
+
+- The core has a new section, `## Delegation`, with the rules for briefing a sub-agent. They sat under `## BMad-first` before. If your own rules cite `core §BMad-first` for briefing, point them to `core §Delegation`.
+- The core has a short glossary of the method's own words.
+- The core now names the steps that need your yes: a commit, a push, opening or merging a PR, and a release. One exception: a BMad build can make its own local commit, but it still asks before a push.
+- A new session, a sub-agent or another object needs a new approval. A compaction does not.
+- If a review proposes a fix that loosens a new safety check, Claude no longer applies it by itself. It tells you what the looser check will let through, and you decide.
+- Claude writes the why of every code decision in the commit body. A decision that is hard to reverse also goes in a decision folder or a memory topic.
+- Claude reads only the part of the core that a pointer names, not the whole file.
+- In a BMad build, an unclear review finding no longer stops the whole batch. The build sets it aside and names it.
+- Claude writes the verification record only in the commit that closes a piece of work.
+- The `diagnosis` playbook can end when no place exists for a regression test. Claude logs that as a finding.
+- The `parallel-agents`, `github-usage` and `ui-design` playbooks now follow the current Claude Code docs. The `{orchestrator}` placeholder is gone.
+- Every sub-agent is now told that tracker and status updates stay with the session that started it.
+
 ## 0.6.7
 
 This is the first public release of ensemble. The versions before it were private pre-releases, and this repository

@@ -4,28 +4,14 @@
 // can't forget it as context grows. PostToolUse is the only 100%-reliable enforcement point for this.
 // No `format` configured, no file, or the formatter absent/failing → no-op. NEVER blocks an edit.
 // Fail-silent (any error → exit 0).
-import { emitSystemMessage, exitDrained, hookSetting } from "./_hook-io.mjs";
+import { emitSystemMessage, exitDrained, hookSetting, readPayload } from "./_hook-io.mjs";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { commandForm, firstInSession, noShellNote, readCommands, resolveProjectRoot, resolveWorkTree, runCommand } from "./_resolve.mjs";
 
 if (hookSetting(import.meta.url) === "off") await exitDrained();
 
-async function readStdin() {
-  return await new Promise((resolve) => {
-    let b = "";
-    process.stdin.on("data", (c) => (b += c));
-    process.stdin.on("end", () => resolve(b));
-    process.stdin.on("error", () => resolve(b));
-  });
-}
-
-let payload = {};
-try {
-  payload = JSON.parse((await readStdin()).replace(/^\uFEFF/, "") || "{}");
-} catch {
-  process.exit(0);
-}
+const payload = await readPayload();
 
 if (payload?.hook_event_name !== "PostToolUse") process.exit(0);
 const file = payload?.tool_input?.file_path;

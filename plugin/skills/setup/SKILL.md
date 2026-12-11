@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up the ensemble method in this project. It asks where ensemble works (every project or this one) and which profile. It asks the placeholder values the profile needs. It proposes the commands.json checks, the format command and the package-manager discourage entries, based on what the project already has. It writes each file only after the user's yes. It ends with what is on and why the rest is not. Run it again to change the answers. `/ensemble:setup check` only reports what is on. It writes and asks nothing.
+description: Set up the ensemble method in this project. It asks where ensemble works (every project or this one) and which profile. It asks the placeholder values the profile needs. It proposes the commands.json checks, the format command and the package-manager discourage entries, based on what the project already has. It shows the permissions.deny lines that keep dotenv files out of Read and Grep, and the user adds them. It writes each file only after the user's yes. It ends with what is on and why the rest is not. Run it again to change the answers. `/ensemble:setup check` only reports what is on. It writes and asks nothing.
 disable-model-invocation: true
 ---
 
@@ -11,12 +11,12 @@ whatever the user already has: add to a file, never rewrite or drop a line, key 
 Install nothing, commit nothing, delete nothing, and turn no hook on or off. When you cannot ask (no AskUserQuestion,
 for example in a headless run), print what you would write and write nothing.
 
-**`/ensemble:setup check`** (the argument is `check`): run step 1, then report as step 6 does, and nothing else.
+**`/ensemble:setup check`** (the argument is `check`): run step 1, then report as step 7 does, and nothing else.
 Write nothing and ask nothing: no AskUserQuestion.
 In the report, list the files that exist instead of what was written, and leave out the line about a new session.
-Report each item from the files as they are now: with no `.claude/commands.json`, `dod-gate`, `format-on-edit` and
-`tool-contract` have nothing to run, and the report says so. What setup would propose from step 1 goes in one closing
-line at most.
+Report each item from the files as they are now: with no `.claude/commands.json`, `format-on-edit` and
+`command-check` have nothing to run, `dod-gate` runs only its test-weaken check, and the report says so. What setup
+would propose from step 1 goes in one closing line at most.
 
 ## 1. Look around, read only
 
@@ -27,13 +27,29 @@ line at most.
   `.claude/commands.json`, `.claude/rules/`, and the three ensemble files: `~/.claude/ensemble.json`,
   `.claude/ensemble.json`, `.claude/ensemble.local.json`. For a hot-core import line, also read the same CLAUDE
   files in the folders above the project, and the files they import.
-- The profile saved in `/config`, that key only (the file can hold secrets under `env`, so never print it whole):
-  `jq -r '.pluginConfigs["ensemble@ensemble"].options.profile // empty' ~/.claude/settings.json`, or without `jq`
-  (Node.js is there, the hooks need it):
-  `node -e "const s=require(require('os').homedir()+'/.claude/settings.json');console.log(s.pluginConfigs?.['ensemble@ensemble']?.options?.profile ?? '')"`;
-  and
-  whether `ENSEMBLE_PROFILE` is set (`printenv ENSEMBLE_PROFILE`).
+- The profile saved in `/config`, that key only (the file can hold secrets under `env`, so never print it whole).
+  Run (Node.js is there, the hooks need it):
+  `node -e "const f=require('os').homedir()+'/.claude/settings.json';let t,s;try{t=require('fs').readFileSync(f,'utf8')}catch(e){console.log((e.code==='ENOENT'?'no file: ':'cannot read: ')+f);process.exit(e.code==='ENOENT'?0:1)}try{s=JSON.parse(t.trimStart())}catch{console.log('not valid JSON: '+f);process.exit(1)}console.log(s?.pluginConfigs?.['ensemble@ensemble']?.options?.profile ?? '')"`;
+  and whether `ENSEMBLE_PROFILE` is set (`printenv ENSEMBLE_PROFILE`).
+- The `permissions.deny` key of `~/.claude/settings.json` and of the project's `.claude/settings.json`, that key
+  only, for the same reason. For each of the two files, run
+  `node -e "const f=process.argv[1];let t,s;try{t=require('fs').readFileSync(f,'utf8')}catch(e){console.log((e.code==='ENOENT'?'no file: ':'cannot read: ')+f);process.exit(e.code==='ENOENT'?0:1)}try{s=JSON.parse(t.trimStart())}catch{console.log('not valid JSON: '+f);process.exit(1)}console.log(JSON.stringify(s?.permissions?.deny ?? []))" FILE`,
+  with `FILE` the absolute path.
+- These readers print only a file's name when they cannot use it, never a line of it: `no file: FILE` (it holds no
+  line), `cannot read: FILE`, or `not valid JSON: FILE`. Do not read the file any other way.
 - `claude plugin list`: where `ensemble` is installed now (user, project or local scope).
+- **The runtime.** Each problem names its fix:
+  - `node --version`. Not found, or below 24: an error. The hooks need Node.js 24 or later on PATH; the fix is in
+    the README's Install section. From 24.0 to 24.7: one line, that wildcards in a spec's `paths:` do not match, only
+    literal paths and folder prefixes (24.8 fixes it).
+  - `claude --version`. Below 2.1.271, the minimum in the plugin manifest: an error, with the fix `claude update`.
+  - On Windows only: whether `ENSEMBLE_SHELL` is set (`printenv ENSEMBLE_SHELL`) or Git Bash is installed
+    (`CLAUDE_CODE_GIT_BASH_PATH`, else `where.exe bash`). Neither: checks written as shell code are skipped; the fix
+    is Git for Windows, or `ENSEMBLE_SHELL` naming a POSIX sh (the README's Configure section).
+  - Say this one line as a possibility, not a finding: an app started from the Dock or a launcher (the desktop app,
+    an IDE) can get a narrower PATH than the terminal, so a `node` the terminal finds can be missing there, and every
+    hook then shows `Executable not found in $PATH`. To check, compare `command -v node` in a session of that app
+    with the same command in a terminal.
 - **Checks** the project already has. Propose only these, never a tool the project does not use:
   - `package.json` scripts: `test`, `lint`, `typecheck`;
   - `Makefile` targets: `test`, `lint`, `check`;
@@ -136,7 +152,7 @@ Written by /ensemble:setup; run it again to change them.
   today, which can change. Each runs when a turn ends, with a 180-second limit, so leave out a long end-to-end suite.
 - `format`: the formatter from step 1, or none when unsure.
 - `discourage`: from the lockfile table in step 1, one entry per discouraged tool, `{ "tool": "npm", "use": "pnpm" }`
-  (`"use": "uv pip"` for `pip` and `pip3` under `uv.lock`). `tool-contract` compares `tool` with the command's first
+  (`"use": "uv pip"` for `pip` and `pip3` under `uv.lock`). `command-check` compares `tool` with the command's first
   word only, so `npx`, `python -m pip` or `pnpm exec npm` pass, and it denies only when the first word of `use` is
   installed. Add only the entries whose `tool` the list does not have yet. In a mixed repository show the entries for
   each lockfile and ask which manager the project uses, or none; when you cannot ask, print both sets and add none.
@@ -169,22 +185,56 @@ name the file and the line, and ask:
   `playbook-hints` stay off unless a `hooks` key turns them on. Where the profile comes from `/config` or `ENSEMBLE_PROFILE`, say
   where to set `off`.
 
-## 6. Report
+## 6. The `permissions.deny` lines
+
+Claude Code keeps a file that `permissions.deny` names out of the Read and Grep tools' results. So a dotenv file
+stays out of a search that `secret-guard` lets through, such as a Grep of the project.
+
+The setup never writes a settings file. It shows the lines, and the user adds them.
+
+- Show the lines that neither settings file holds yet: `Read(**/.env)` and `Read(**/.env.local)`. Show
+  `Read(**/*.pem)` and `Read(**/*.key)` only when the user asks for more, because a certificate is often read on
+  purpose.
+- Never show `Read(**/.env.*)`. It also hides `.env.example`, which shows the names a project needs.
+- Say where the lines go: the `deny` list under `permissions` in `~/.claude/settings.json` (every project) or in the
+  project's `.claude/settings.json` (everyone who clones it). Show them as items to add to that list, never a
+  settings file:
+
+```json
+"Read(**/.env)",
+"Read(**/.env.local)"
+```
+
+- Say it in plain words: if the file already has a `permissions` key, add the items to its `deny` list (or add a
+  `deny` list to it). Do not paste a second `permissions` key: only one of the two would count, and nothing would
+  say so. Only a file with no `permissions` key gets a new one: `"permissions": { "deny": [...] }`.
+- If step 1 printed `not valid JSON` or `cannot read` for a settings file, name the file and say so.
+
+## 7. Report
 
 End with a short list:
 - each file: written, left as it was, or skipped; and any install command the user still has to run;
+- the runtime from step 1: the Node.js and Claude Code versions, and on Windows the POSIX shell, each problem with
+  its fix;
 - what is on, and why the rest is not:
   - the hot core: from the hooks by the profile, or none (`off`), and any import line of it, named as a second copy
     when the profile is not `off`; for the profile, where it comes from, the first that sets it: `ENSEMBLE_PROFILE`,
     `.claude/ensemble.local.json`, `.claude/ensemble.json`, the `/config` option, `~/.claude/ensemble.json`, else the
     default `light`;
-  - `dod-gate`: the number of checks, or none;
+  - `dod-gate`: the number of checks, or none; and its test-weaken check, on or off, and what sets it:
+    `ENSEMBLE_DOD_TEST_WEAKEN`, else the old `ENSEMBLE_DOD_TEST_SHRINK=on` or `DOD_TEST_SHRINK=1`, else the profile
+    (on in `light` and `full`, off in `off`);
   - `format-on-edit`: the `format` command, or none;
-  - `tool-contract`: `discourage` entries, or none;
+  - `command-check`: `discourage` entries, or none;
+  - the `permissions.deny` lines: which of `Read(**/.env)` and `Read(**/.env.local)` each settings file holds, as
+    step 1 read them;
   - every hook switched off by an `ENSEMBLE_<HOOK>` variable or a `hooks` key in an ensemble file, with where; a
-    project's file can only tighten a guard (`secret-guard`, `tool-contract`, `model-guard`), so name a
+    project's file can only tighten a guard (`secret-guard`, `command-check`, `model-guard`), so name a
     looser value there (an `off`, or a `warn` under a stricter `deny`) as ignored;
-  - `code-review-reminder` starts off: `"hooks": { "code-review-reminder": "on" }` turns it on; `memory-lint` and
+  - an old `tool-contract` or `code-review-reminder` key or variable: these still work in this release (a variable
+    beats every file, and in one file the `command-check` key beats the old key), and the next release drops them;
+    name each with its `command-check` value;
+  - the code-review reminder starts off: `"hooks": { "command-check": "all" }` turns it on; `memory-lint` and
     `refs-check` start on only in the `full` profile, `playbook-hints` in `light` and `full`, and the same key with
     `on` or `off` overrides the profile;
 - not in `check`: that the profile, a removed import line and the rules file take effect in a new session, not in

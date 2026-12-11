@@ -21,7 +21,7 @@
   `effort` unless the frontmatter sets it: `medium` for builds, `high` for reviews, `low` for a read-only `haiku`
   sweep; name model and agent count in the approval question (`model-guard` checks the alias). (core §Model/effort)
 - **Brief every delegation:** task, AC, `file:line`, constraints, what is NOT their job, and the memory files and
-  artifacts *by name*. Serialize builds; never delegate approvals or the status sync. (core §BMad-first)
+  artifacts *by name*. Serialize builds; never delegate approvals or the status sync. (core §Delegation)
 - **Definition of Ready** for non-trivial work: AC + risk tier + test plan (AI-built: the spec as failing tests
   first). A trivium skips it. (core §Definition of Ready)
 - **Definition of Done:** lint + typecheck + tests green (Stop DoD gate; tests not weakened); diagnose before

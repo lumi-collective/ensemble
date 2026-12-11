@@ -27,8 +27,9 @@ export const ADDITIONAL_CONTEXT_EVENTS = new Set([
 ]);
 
 // One ensemble file: `{ v }`, the object; `{}` when it is missing; else `{ problem }`, why it is skipped: not a regular
-// file (a repository can track a link to /dev/zero), over 64 KB, unreadable, not valid JSON, or not a JSON object.
-function inspectEnsembleFile(p) {
+// file (a repository can track a link to /dev/zero), over `max` bytes (64 KB), unreadable, not valid JSON, or not a JSON
+// object. A link is followed.
+export function inspectEnsembleFile(p, max = 65536) {
   let st;
   try {
     st = statSync(p);
@@ -36,7 +37,7 @@ function inspectEnsembleFile(p) {
     return e.code === "ENOENT" || e.code === "ENOTDIR" ? {} : { problem: `unreadable (${e.code})` };
   }
   if (!st.isFile()) return { problem: "not a regular file" };
-  if (st.size > 65536) return { problem: "over 64 KB" };
+  if (st.size > max) return { problem: `over ${Math.round(max / 1024)} KB` };
   let v;
   try {
     v = JSON.parse(readFileSync(p, "utf8").replace(/^\uFEFF/, ""));
@@ -70,18 +71,20 @@ const ensembleFiles = () => ensembleFileStates().filter((f) => f.v);
 // The guards a cloned repository may only tighten: of its own ensemble files and ~/.claude/ensemble.json (else the
 // default) the strictest mode wins. The user's file can loosen one only down to the default; below a project's value,
 // only the env can.
-// Each with the default and modes it passes to hookSetting(), for guardsOff().
+// Each with the default and modes it passes to hookSetting(), for guardsOff(); command-check reads only its modes, in
+// commandCheckFrom(). command-check's `all` (the contract part and the review reminder) is stricter than `on`, so a
+// project's file can turn the reminder on.
 const GUARDS = new Map([
   ["secret-guard", ["on", ["on", "off"]]],
-  ["tool-contract", ["on", ["on", "off"]]],
+  ["command-check", ["on", ["all", "on", "off"]]],
   ["model-guard", ["warn", ["deny", "warn", "off"]]],
 ]);
-const STRICTNESS = { off: 0, on: 1, warn: 1, deny: 2 };
+const STRICTNESS = { off: 0, on: 1, warn: 1, all: 2, deny: 2 };
 const USER_FILE = "~/.claude/ensemble.json";
 
 // The first valid value, case-insensitive, with 1 / true and 0 / false (also JSON booleans) as aliases of on / off.
 // Unset, empty or unknown passes to the next; an `on` the caller has no mode for gives `fallback`; none: undefined.
-function pick(values, fallback, modes) {
+export function pick(values, fallback, modes) {
   const alias = { 1: "on", true: "on", 0: "off", false: "off" };
   for (const value of values) {
     if (!["string", "boolean", "number"].includes(typeof value)) continue;
@@ -105,7 +108,8 @@ export function hookSetting(metaUrl, fallback = "on", modes = ["on", "off"]) {
 
 // Each hook's setting, as hookSetting() found it: `{ mode, env, fromEnv }` where only the variable switches it off
 // (it is set, or a project's file sets a guard), else `{ mode, path }`, the ensemble file to switch it off in: the
-// first that sets it, or ~/.claude/ensemble.json when none does.
+// first that sets it, or ~/.claude/ensemble.json when none does. command-check's own entry comes from
+// commandCheckParts(): `{ env }` or `{ path }`, with no mode.
 const held = {};
 function setting(file, fallback, modes) {
   const env = `ENSEMBLE_${file.toUpperCase().replace(/-/g, "_")}`;
@@ -126,13 +130,64 @@ function setting(file, fallback, modes) {
   return files.some((f) => f.project && sets(f)) ? { mode, env } : { mode, path: USER_FILE };
 }
 
+// command-check's parts from `env` and the ensemble files (most specific first): `{ contract, reminder }` (booleans)
+// with `contractHolder`, where the contract part's setting is held, `{ env }` or `{ path }`, and `holder`, the switch
+// the deny's off line names, which turns both parts off. The switch, ENSEMBLE_COMMAND_CHECK
+// or `hooks.command-check`: `on`, the default, is the contract part; `all` adds the review reminder; `off` is neither.
+// Each part by level: the new variable, then the part's old variable, then the files, where in one file the new key
+// beats the part's old key. Across files the guard rule, for both parts: the user's file sets the floor and any
+// project file that sets the part on raises it (so `all` ranks above `on`). The old names (ENSEMBLE_TOOL_CONTRACT /
+// `tool-contract`, ENSEMBLE_CODE_REVIEW_REMINDER / `code-review-reminder`) are deprecated aliases, to be removed in the
+// next release.
+export function commandCheckFrom(env, files) {
+  const modes = GUARDS.get("command-check")[1];
+  const own = pick([env.ENSEMBLE_COMMAND_CHECK], "on", modes);
+  const part = (old, fromMode, fallback) => {
+    if (own) return { on: fromMode(own), holder: { env: "ENSEMBLE_COMMAND_CHECK" } };
+    const oldEnv = `ENSEMBLE_${old.toUpperCase().replace(/-/g, "_")}`;
+    const fromOld = pick([env[oldEnv]], "on", ["on", "off"]);
+    if (fromOld) return { on: fromOld === "on", holder: { env: oldEnv } };
+    const value = (f) => {
+      const m = pick([f.v.hooks?.["command-check"]], "on", modes);
+      if (m) return fromMode(m);
+      const o = pick([f.v.hooks?.[old]], "on", ["on", "off"]);
+      return o === undefined ? undefined : o === "on";
+    };
+    const floor = files.filter((f) => !f.project).map(value).find((v) => v !== undefined) ?? fallback;
+    // Raised by a project's file: only a variable switches it off below that.
+    if (files.some((f) => f.project && value(f) === true)) return { on: true, holder: { env: "ENSEMBLE_COMMAND_CHECK" } };
+    return { on: floor, holder: { path: USER_FILE } };
+  };
+  const contract = part("tool-contract", (m) => m !== "off", true);
+  const reminder = part("code-review-reminder", (m) => m === "all", false);
+  // The off line's holder must turn both parts off: when something else holds the reminder, only the new variable does.
+  const same = contract.holder.env === reminder.holder.env && contract.holder.path === reminder.holder.path;
+  const holder = reminder.on && !same ? { env: "ENSEMBLE_COMMAND_CHECK" } : contract.holder;
+  return { contract: contract.on, reminder: reminder.on, holder, contractHolder: contract.holder };
+}
+
+// command-check's parts for this process, `{ contract, reminder, by }`: `by` names what holds the contract part's
+// setting, for guardsOff(). The deny's off line reads `holder`, which also turns the reminder off.
+export function commandCheckParts() {
+  const c = commandCheckFrom(process.env, ensembleFiles());
+  held["command-check"] = c.holder;
+  return { contract: c.contract, reminder: c.reminder, by: c.contractHolder.env ?? USER_FILE };
+}
+
 // The guards that are off, as `{ hook, by }`: their variable, or ~/.claude/ensemble.json (a project's file cannot
-// loosen a guard).
+// loosen a guard). command-check counts as off when its contract part is.
 export const guardsOff = () =>
   [...GUARDS]
-    .map(([hook, [fallback, modes]]) => ({ hook, ...setting(hook, fallback, modes) }))
-    .filter((g) => g.mode === "off")
-    .map((g) => ({ hook: g.hook, by: g.fromEnv ? g.env : USER_FILE }));
+    .map(([hook, [fallback, modes]]) => {
+      if (hook === "command-check") {
+        const c = commandCheckParts();
+        return { hook, off: !c.contract, by: c.by };
+      }
+      const g = setting(hook, fallback, modes);
+      return { hook, off: g.mode === "off", by: g.fromEnv ? g.env : USER_FILE };
+    })
+    .filter((g) => g.off)
+    .map(({ hook, by }) => ({ hook, by }));
 
 // The hot core profile, `full`, `light` or `off`: ENSEMBLE_PROFILE, else the `profile` key of the project's ensemble
 // files, else the /config option (CLAUDE_PLUGIN_OPTION_PROFILE, absent until a value is saved), else the key in
@@ -170,11 +225,40 @@ const readOrNull = (p) => {
   }
 };
 
+const pluginRoot = () => process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), "..");
+
 // The method folder of this plugin copy, or undefined: a release keeps method/ in the plugin, a source checkout beside it.
 export function findMethodDir() {
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), "..");
-  return [join(pluginRoot, "method"), join(pluginRoot, "..", "method")].find((d) => readOrNull(join(d, "CLAUDE.hot.md")) !== null);
+  const root = pluginRoot();
+  return [join(root, "method"), join(root, "..", "method")].find((d) => readOrNull(join(d, "CLAUDE.hot.md")) !== null);
 }
+
+// The release notes of this plugin copy, `{ path, text }`, or undefined: a release keeps CHANGELOG.md in the plugin, a
+// source checkout in mirror/ beside it.
+export function findChangelog() {
+  const root = pluginRoot();
+  for (const path of [join(root, "CHANGELOG.md"), join(root, "..", "mirror", "CHANGELOG.md")]) {
+    const text = readOrNull(path);
+    if (text !== null) return { path, text };
+  }
+  return undefined;
+}
+
+// The version whose update notice also shows when no stamp is there.
+// shortcut: the release before it wrote no stamp, so its users have none; remove this in the next release, and a
+// missing stamp then means a first install, which stays silent.
+export const NOTICE_WITHOUT_STAMP = "0.7.0";
+
+// The stamp's file name in CLAUDE_PLUGIN_DATA.
+export const NOTICE_STAMP = "update-notice-version";
+
+// Whether the update notice shows, from the stamp (the last version it showed for, or null) and the current version.
+// The stamp is written whenever it differs from the current version.
+export const updateNoticeDue = (stamp, current) => (stamp ? stamp !== current : current === NOTICE_WITHOUT_STAMP);
+
+// The oldest Node.js major the hooks support, and whether `version` (as process.versions.node gives it) is below it.
+export const NODE_MIN_MAJOR = 24;
+export const nodeTooOld = (version) => Number.parseInt(String(version).replace(/^v/, ""), 10) < NODE_MIN_MAJOR;
 
 // The hot core this plugin copy gives, for method-sync-check (the session) and subagent-brief (each sub-agent):
 // `{ profile, core, pathLine }`. `core` is CLAUDE.hot.md (`full`) or CLAUDE.hot.light.md (`light`) without its leading
@@ -190,7 +274,8 @@ export function hotCore() {
     core: (own ?? "").replace(/^<!--[\s\S]*?-->\s*/, ""),
     pathLine:
       `method folder: ${methodDir} — the core is CLAUDE.core.md there and the playbooks are ` +
-      "playbooks/<name>.md; a `(core §…)` or playbook pointer resolves to that folder.",
+      "playbooks/<name>.md; a `(core §…)` or playbook pointer resolves to that folder. For a `core §` pointer read " +
+      "only that part, not the whole file: search for the `## ` heading or the bold title it names.",
   };
 }
 
@@ -202,6 +287,25 @@ export function exitDrained() {
     const done = () => process.exit(0);
     process.stdin.on("end", done).on("error", done).resume();
   });
+}
+
+// The hook's payload: stdin read to its end (a large or slow input too), a UTF-8 BOM dropped (Windows PowerShell 5.1
+// adds one), empty input read as `{}`. Input that is not JSON, or JSON but no object, ends the hook: exit 0 with no
+// output, so bad input never blocks a tool call.
+export async function readPayload() {
+  const raw = await new Promise((res) => {
+    let b = "";
+    // Decoded as one stream, so a multi-byte character split between two chunks stays whole.
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (c) => (b += c)).on("end", () => res(b)).on("error", () => res(b));
+  });
+  try {
+    const v = JSON.parse(raw.replace(/^﻿/, "") || "{}");
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {
+    /* not JSON */
+  }
+  process.exit(0);
 }
 
 function print(obj) {
@@ -216,19 +320,19 @@ export const unnamed = (text) => ({ unnamed: text });
 
 // Every message starts with the hook that sends it, `ensemble <hook>: `. A list is one message per item, a blank line
 // apart. Control characters but the line feed and the tab are dropped: a path or a check name comes from the project
-// and must not drive the user's terminal.
-const named = (text) =>
+// and must not drive the user's terminal. Exported so a hook can measure its output before it adds to it.
+export const named = (text) =>
   []
     .concat(text)
     .map((t) => (typeof t === "object" ? t.unnamed : `ensemble ${HOOK}: ${String(t).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")}`))
     .join("\n\n");
 
-// How to switch the running hook off, where its setting is held now. For the user's line only: a reason the model
+// How to switch the running hook off, in a form that wins over its setting now. For the user's line only: a reason the model
 // reads must not tell it how to undo the guard that just stopped it (a synchronous systemMessage does not reach it).
 function offSwitch() {
   const h = held[HOOK] ?? { path: USER_FILE };
   return h.env
-    ? `to switch this hook off, set ${h.env}=off (in the "env" of a settings.json, or the shell): only that variable decides here`
+    ? `to switch this hook off, set ${h.env}=off (in the "env" of a settings.json, or the shell): it beats every ensemble file`
     : `to switch this hook off: {"hooks": {"${HOOK}": "off"}} in ${h.path}`;
 }
 
@@ -259,9 +363,10 @@ export function emitCompactInstructions(text) {
 
 // A decision-block fed back to the agent (Stop / SubagentStop; other events: see the Claude Code hooks reference). `note`, a user-facing
 // systemMessage, travels in the same object: a second object on stdout would make the output unparseable. The
-// systemMessage also carries the off switch.
-export function emitBlock(reason, note) {
-  print({ decision: "block", reason: named(reason), systemMessage: named([note, offSwitch()].filter((t) => t?.length)) });
+// systemMessage also carries the off switch, or `off` in its place when the hook knows a line that works where the
+// usual one would not.
+export function emitBlock(reason, note, off) {
+  print({ decision: "block", reason: named(reason), systemMessage: named([note, off ?? offSwitch()].filter((t) => t?.length)) });
 }
 
 // PreToolUse-only: DENY a tool call with a reason that NAMES the canonical replacement, so the model

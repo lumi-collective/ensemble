@@ -3,7 +3,7 @@
 The routing map for a project where BMad is installed (a project rule can point here), from the installed hub catalog
 (`knowledge.py`, `roster.py`) and each `SKILL.md`. The installed version lives in each module record
 (`bmod-<code>/bmod.toml`): check it, never quote from memory. When to ask and how to dispatch: the BMad note `bmad-skill-residue` gives at
-session start; what to brief: the hot core's "Brief every delegation"; both: core §BMad-first.
+session start and core §BMad-first; what to brief: core §Delegation.
 
 `{out}` = `{output_folder}/{active_initiative}/` (or `{output_folder}/` with none active); a document is
 `<type>-<slug>/<type>-<slug>.md`. Core-tools skills belong to no phase: placed at their usual entry, offer them
@@ -17,9 +17,8 @@ or Winston in words to create, update or validate one. An override keyed by an o
 replacing one. `knowledge.py --templates` lists every template with the persona that owns it.
 
 Review has one route: `bmad-code-review` with the altitude delete-pass, plus the security lens when the diff crosses a
-trust boundary; the fresh independent reviewer is a reviewer agent where you have one (e.g. a user-level
-`reviewer`), else a general agent with the review brief. `ponytail:ponytail-review`, the built-in
-`/code-review` and `simplify` overlap it: run them only when the user names them. BMad's review lenses run on their
+trust boundary; the fresh independent reviewer is a reviewer agent where you have one, else a general agent with
+the review brief. The built-in `/code-review` and `simplify` overlap it: run them only when the user names them. BMad's review lenses run on their
 dispatcher's model: dispatch `bmad-build` and `bmad-code-review` at the tier the review needs. `bmad-build` commits
 locally at its step 5; that commit needs no separate ask, but the push stays gated.
 

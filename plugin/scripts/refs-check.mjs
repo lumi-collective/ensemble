@@ -15,7 +15,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { emitAdditionalContext, exitDrained, findMethodDir, fullProfileDefault, hookSetting } from "../hooks/_hook-io.mjs";
+import { emitAdditionalContext, exitDrained, findMethodDir, fullProfileDefault, hookSetting, readPayload } from "../hooks/_hook-io.mjs";
 import { shellEnv } from "../hooks/_resolve.mjs";
 
 const FLAG_COMMANDS = new Set(["claude", "gh", "rg", "jq", "scc", "vale", "brew"]);
@@ -242,14 +242,8 @@ function defaultFiles(cwd) {
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain && process.argv.includes("--hook")) {
   if (hookSetting(import.meta.url, fullProfileDefault()) === "off") await exitDrained();
+  const payload = await readPayload();
   try {
-    const raw = await new Promise((res) => {
-      let b = "";
-      process.stdin.on("data", (c) => (b += c));
-      process.stdin.on("end", () => res(b));
-      process.stdin.on("error", () => res(b));
-    });
-    const payload = JSON.parse(raw.replace(/^﻿/, "") || "{}");
     const given = String(payload?.tool_input?.file_path ?? "");
     const rules = /(^|[\\/])(CLAUDE[^\\/]*|AGENTS)\.md$/.test(given) || /(^|[\\/])\.claude[\\/]rules[\\/].+\.md$/.test(given);
     if (payload?.hook_event_name === "PostToolUse" && given && rules) {

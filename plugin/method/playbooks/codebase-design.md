@@ -46,8 +46,9 @@ then compare on depth, locality, and seam placement. See the **DESIGN-IT-TWICE**
 
 ## Record only load-bearing decisions
 
-A design decision gets an ADR (core §Decision log) only when **all three** hold: it's **hard to reverse**,
-**surprising without context**, and the result of a **real trade-off**. Otherwise the code is the record.
+Every design decision's why goes in its commit body (core §Decision log). It also gets an ADR in the project's
+decision folder or memory topic only when **all three** hold: it's **hard to reverse**, **surprising without
+context**, and the result of a **real trade-off**.
 
 ## Anti-patterns
 

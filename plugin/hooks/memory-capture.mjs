@@ -17,29 +17,12 @@
 // the installed plugin as well as from a copy inside the project — not via a hardcoded relative path.
 import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { emitAdditionalContext, emitCompactInstructions, exitDrained, hookSetting } from "./_hook-io.mjs";
+import { emitAdditionalContext, emitCompactInstructions, exitDrained, hookSetting, readPayload } from "./_hook-io.mjs";
 import { resolveHarnessMemory, resolveMemoryDir, resolveSibling } from "./_resolve.mjs";
 
 if (hookSetting(import.meta.url) === "off") await exitDrained();
 
-let raw = "";
-try {
-  raw = await new Promise((resolve) => {
-    let buf = "";
-    process.stdin.on("data", (c) => (buf += c));
-    process.stdin.on("end", () => resolve(buf));
-    process.stdin.on("error", () => resolve(buf));
-  });
-} catch {
-  process.exit(0);
-}
-
-let payload = {};
-try {
-  payload = JSON.parse(raw.replace(/^\uFEFF/, "") || "{}");
-} catch {
-  process.exit(0);
-}
+const payload = await readPayload();
 
 const event = String(payload?.hook_event_name ?? "");
 

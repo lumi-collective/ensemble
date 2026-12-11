@@ -46,8 +46,8 @@ until it fails most runs), not a one-shot clean repro.
 
 Root cause stated with **evidence grade** (confirmed / likely / speculative) + `file:line`; the
 red-capable loop now passes; the regression test is committed and, with the fix undone in the working tree only (an
-edit, never a commit), went red once, then green again with the fix restored (or the missing-seam finding is
-logged); all `[DEBUG-…]` lines removed.
+edit, never a commit), went red once, then green again with the fix restored; with no seam, the missing-seam finding
+is logged instead; all `[DEBUG-…]` lines removed.
 
 ## Anti-patterns
 

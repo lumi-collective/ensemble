@@ -11,6 +11,8 @@
 //   node test-hooks.mjs <dir>     a project's own hook directory: output shape and bad input only
 //   node test-hooks.mjs --only <name>   a red/green run: only the lines naming <name> count, and no hook but the one
 //                                 named starts (the others see silence); never a release result
+//   ENSEMBLE_TEST_HOOKS_SUBSET=gate node test-hooks.mjs   the publish chain's self-test only: the hook contract and the
+//                                 removed-hooks rows, every other section skipped; never a release result
 //
 // Deterministic and offline: every hook runs with an environment built from scratch — PATH, a temp HOME,
 // a temp TMPDIR and the case's own variables — so nothing from the caller's shell (a CLAUDE_PROJECT_DIR, a
@@ -30,7 +32,7 @@ const onlyAt = process.argv.indexOf("--only");
 const ONLY = onlyAt > 1 ? process.argv.splice(onlyAt, 2)[1] : undefined;
 const projectMode = Boolean(process.argv[2]);
 const HOOKS = projectMode ? realpathSync(process.argv[2]) : OWN_HOOKS;
-const { validateOutput, ADDITIONAL_CONTEXT_EVENTS } = await import(pathToFileURL(join(OWN_HOOKS, "_hook-io.mjs")).href);
+const { validateOutput, ADDITIONAL_CONTEXT_EVENTS, NOTICE_STAMP, NOTICE_WITHOUT_STAMP, nodeTooOld } = await import(pathToFileURL(join(OWN_HOOKS, "_hook-io.mjs")).href);
 
 let failures = 0;
 const shown = (m) => !ONLY || m.includes(ONLY);
@@ -41,6 +43,10 @@ let passed = 0;
 let skipped = 0;
 const ok = (m) => { if (shown(m)) { console.log(`✓ ${m}`); passed++; } };
 const skip = (m) => { console.log(`- skip: ${m}`); skipped++; };
+// ENSEMBLE_TEST_HOOKS_SUBSET=gate: only the hook contract (registrations, output shape, bad input) and the
+// removed-hooks rows, for the publish chain's sandbox self-test; never a release result (the export unsets it).
+const GATE_ONLY = process.env.ENSEMBLE_TEST_HOOKS_SUBSET === "gate";
+if (GATE_ONLY) console.log("subset gate: only the hook contract and removed-hooks rows run; not a full-suite result");
 
 // Realpath'd, because a git toplevel comes back realpath'd (macOS: /var -> /private/var). The native form also expands
 // a Windows 8.3 short name (a CI runner's TEMP is C:\Users\RUNNER~1\…), which git always returns in full.
@@ -98,19 +104,28 @@ const env = (extra = {}) => {
   }
 }
 
-function run(script, payload, { cwd = neutralCwd, vars = {}, args = [] } = {}) {
+// `slow`: the input arrives in three pieces 150 ms apart, as a busy pipe delivers it (a small writer process feeds it).
+function run(script, payload, { cwd = neutralCwd, vars = {}, args = [], slow = false } = {}) {
   const input = typeof payload === "string" ? payload : JSON.stringify(payload);
   if (!started(basename(script))) return { status: 0, stdout: "", stderr: "" };
-  return spawnSync(process.execPath, [script, ...args], { input, cwd, env: env(vars), encoding: "utf8", timeout: 15000 });
+  if (!slow) return spawnSync(process.execPath, [script, ...args], { input, cwd, env: env(vars), encoding: "utf8", timeout: 15000 });
+  const writer =
+    `const c = require("node:child_process").spawn(process.execPath, ${JSON.stringify([script, ...args])}, { stdio: ["pipe", "pipe", "inherit"] });` +
+    `let o = ""; c.stdout.on("data", (d) => (o += d)); c.stdin.on("error", () => {});` +
+    `c.on("close", (status) => process.stdout.write(JSON.stringify({ status, stdout: o })));` +
+    `const p = ${JSON.stringify(input)}, k = Math.ceil(p.length / 3); let i = 0;` +
+    `const next = () => (i === 3 ? c.stdin.end() : (c.stdin.write(p.slice(i * k, ++i * k)), setTimeout(next, 150))); next();`;
+  const r = spawnSync(process.execPath, ["-e", writer], { cwd, env: env(vars), encoding: "utf8", timeout: 15000 });
+  try { return JSON.parse(r.stdout); } catch { return { status: null, stdout: "", stderr: r.stderr }; }
 }
 
 // Per-hook tool_input that exercises the EMIT path (not just the no-op early-exit).
 const TRIGGER = {
-  "code-review-reminder.mjs": { command: "git push origin feature/contract-test" },
+  "command-check.mjs": { command: "git push origin feature/contract-test" },
 };
-// Hooks that ship switched off: the contract run turns them on, or it would only ever see silence.
+// Hooks that ship switched off, or with a part off: the contract run turns them on, or it would only ever see silence.
 const SWITCHED_ON = {
-  "code-review-reminder.mjs": { ENSEMBLE_CODE_REVIEW_REMINDER: "on" },
+  "command-check.mjs": { ENSEMBLE_COMMAND_CHECK: "all" },
 };
 
 // ── Registrations: hooks/hooks.json is the one hook -> event map (own mode only). Every entry is exec form,
@@ -177,7 +192,7 @@ for (const file of hookFiles) {
 }
 
 // ── Root resolution: a plugin-like copy outside the project must still act on the project. ──
-if (!projectMode) {
+if (!projectMode && !GATE_ONLY) {
   const P = fresh("proj");
   const SUB = join(P, "sub");
   mkdirSync(SUB);
@@ -235,14 +250,14 @@ if (!projectMode) {
         return r.stdout.includes('"decision":"block"') && r.stdout.includes(mine) && !r.stdout.includes(other);
       },
     },
-    { file: "tool-contract.mjs", payload: () => ({ hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }), fired: (r) => r.stdout.includes('"permissionDecision":"deny"') },
+    { file: "command-check.mjs", payload: () => ({ hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }), fired: (r) => r.stdout.includes('"permissionDecision":"deny"') },
     { file: "format-on-edit.mjs", payload: (c) => ({ hook_event_name: "PostToolUse", tool_input: { file_path: join(P, `fmt-${c.id}`) } }), fired: (r, c) => existsSync(join(P, `fmt-${c.id}`)) },
     { file: "memory-capture.mjs", payload: () => ({ hook_event_name: "SessionStart" }), fired: (r) => r.stdout.includes("UNFLUSHED MEMORY CHECKPOINT") },
     { file: "bmad-skill-residue.mjs", payload: () => ({ hook_event_name: "SessionStart" }), fired: (r) => r.stdout.includes("bmad-drift: red.") },
     { file: "subagent-brief.mjs", payload: () => ({ hook_event_name: "SubagentStart" }), fired: (r) => r.stdout.includes(".claude/rules/scoped.md") },
     { file: "playbook-hints.mjs", payload: () => ({ hook_event_name: "SessionStart", source: "startup" }), fired: (r) => r.stdout.includes("rootcap") },
   ];
-  // tool-contract's first call is the run's first `where` (dod-gate finds Git Bash by its path), and a cold `where`
+  // command-check's first call is the run's first `where` (dod-gate finds Git Bash by its path), and a cold `where`
   // on a fresh Windows runner once took over the hook's 4 s limit: the hook then allows, and [cwd=root] read as a
   // root-resolution failure (seen on the CI). One warm-up call here; the rows still need the deny.
   if (process.platform === "win32") spawnSync("where", ["node"], { cwd: neutralCwd, env: env(), timeout: 15000, windowsHide: true });
@@ -375,12 +390,12 @@ if (!projectMode) {
     else fail(`root: dod-gate.mjs, a nested project: its check did not run in the project folder: ${(r.stdout || r.stderr || "").trim().slice(0, 160)}`);
   }
 
-  // tool-contract: the lead token loses its path and a `.exe` on every platform, so `\tool` (the alias escape) and
-  // `tool.exe` are denied like `tool` — on macOS and Linux too, where an earlier version let them through.
+  // command-check's contract part: the lead token loses its path and a `.exe` on every platform, so `\tool` (the alias
+  // escape) and `tool.exe` are denied like `tool` — on macOS and Linux too, where an earlier version let them through.
   for (const lead of ["\\probe-legacy", "probe-legacy.exe", "/usr/local/bin/probe-legacy", "C:\\bin\\probe-legacy.EXE"]) {
-    const r = run(join(L, "hooks", "tool-contract.mjs"), { hook_event_name: "PreToolUse", cwd: P, tool_input: { command: `${lead} --x` } }, { cwd: P, vars: { CLAUDE_PROJECT_DIR: P } });
-    if (r.stdout.includes('"permissionDecision":"deny"')) ok(`root: tool-contract.mjs denies \`${lead}\` like the bare tool`);
-    else fail(`root: tool-contract.mjs let \`${lead}\` through: ${(r.stdout || r.stderr || "").trim().slice(0, 160)}`);
+    const r = run(join(L, "hooks", "command-check.mjs"), { hook_event_name: "PreToolUse", cwd: P, tool_input: { command: `${lead} --x` } }, { cwd: P, vars: { CLAUDE_PROJECT_DIR: P } });
+    if (r.stdout.includes('"permissionDecision":"deny"')) ok(`root: command-check.mjs denies \`${lead}\` like the bare tool`);
+    else fail(`root: command-check.mjs let \`${lead}\` through: ${(r.stdout || r.stderr || "").trim().slice(0, 160)}`);
   }
 
   // format-on-edit: a hostile file name reaches the formatter as one literal argument and never runs as shell code.
@@ -948,11 +963,24 @@ if (!projectMode) {
       ["a listed alias: the no-model text names it as needing approval", { ENSEMBLE_MODEL_GUARD_APPROVAL: "mythos" }, { prompt: "x" }, (r) => r.stdout.includes("risky builds and review; mythos only after asking the user.")],
       ["a listed alias: the not-an-alias text names it too", { ENSEMBLE_MODEL_GUARD_APPROVAL: "mythos" }, { prompt: "x", model: "gpt-x", effort: "low" }, (r) => r.stdout.includes("is not an alias") && r.stdout.includes("risky builds and review; mythos only after asking the user.")],
       ["the approval deny does not list the alias it is about as another choice", { ...strict }, { prompt: "x", model: "fable" }, (r) => denied(r) && r.stdout.includes("Otherwise use another alias — pick the tier by risk") && !r.stdout.includes("fable only after asking the user"), { transcript_path: tYes }],
+      // A listed base tier is not offered back either, in the tier words or in the clause.
+      ["a listed base tier: the opus deny offers neither opus phrase", { ...strict, ENSEMBLE_MODEL_GUARD_APPROVAL: "fable,opus" }, { prompt: "x", model: "opus", effort: "low" },
+        (r) => denied(r) && r.stdout.includes("sonnet for routine builds and docs against a clear spec; fable only after asking the user.") && !/opus for|opus only after/.test(r.stdout), { transcript_path: tYes }],
+      ["a listed base tier: the sonnet deny does not offer sonnet", { ...strict, ENSEMBLE_MODEL_GUARD_APPROVAL: "sonnet" }, { prompt: "x", model: "sonnet", effort: "low" },
+        (r) => denied(r) && r.stdout.includes("haiku for read-only sweeps and inventories, opus for planning, design, risky builds and review.") && !/sonnet for|sonnet only after/.test(r.stdout), { transcript_path: tYes }],
+      // The approval deny keeps every other listed alias.
+      ["two listed aliases: the fable deny still names mythos as needing approval", { ...strict, ENSEMBLE_MODEL_GUARD_APPROVAL: "fable,mythos" }, { prompt: "x", model: "fable", effort: "low" },
+        (r) => denied(r) && r.stdout.includes("risky builds and review; mythos only after asking the user."), { transcript_path: tYes }],
     ];
     for (const [label, vars, inp, want, extra] of approvalRows) {
       const r = mgRun("Agent", inp, extra, vars);
       if (r.status === 0 && want(r)) ok(`model-guard.mjs approval: ${label}`);
       else fail(`model-guard.mjs approval: ${label}: exit ${r.status}: ${(r.stdout || r.stderr || "").trim().slice(0, 160)}`);
+    }
+    {
+      const r = mgRun("Workflow", { script: "await agent('a')" }, {}, { ENSEMBLE_MODEL_GUARD_APPROVAL: "mythos" });
+      if (r.status === 0 && r.stdout.includes("risky builds and review; mythos only after asking the user.")) ok("model-guard.mjs approval: a listed alias: the Workflow note names it as needing approval");
+      else fail(`model-guard.mjs approval: the Workflow note: exit ${r.status}: ${(r.stdout || r.stderr || "").trim().slice(0, 160)}`);
     }
   }
 
@@ -988,9 +1016,9 @@ if (!projectMode) {
     else fail(`root: resolveProjectRoot through a symlinked root: ${viaLink("m.resolveProjectRoot({ cwd: process.cwd() })")}`);
     if (real(viaLink('m.resolveSibling({ cwd: process.cwd(), sibling: "memory" })')) === join(Q, "memory")) ok("root: resolveSibling through a symlinked root finds the root's own dir");
     else fail(`root: resolveSibling through a symlinked root: ${viaLink('m.resolveSibling({ cwd: process.cwd(), sibling: "memory" })')}`);
-    const r = run(join(L, "hooks", "tool-contract.mjs"), { hook_event_name: "PreToolUse", cwd: neutralCwd, tool_input: { command: "probe-legacy --x" } }, { cwd: neutralCwd, vars: { CLAUDE_PROJECT_DIR: QL } });
-    if (r.stdout.includes('"permissionDecision":"deny"')) ok("root: tool-contract.mjs reads the contract through a symlinked root");
-    else fail(`root: tool-contract.mjs through a symlinked root: ${(r.stdout || r.stderr || "(silent)").trim().slice(0, 160)}`);
+    const r = run(join(L, "hooks", "command-check.mjs"), { hook_event_name: "PreToolUse", cwd: neutralCwd, tool_input: { command: "probe-legacy --x" } }, { cwd: neutralCwd, vars: { CLAUDE_PROJECT_DIR: QL } });
+    if (r.stdout.includes('"permissionDecision":"deny"')) ok("root: command-check.mjs reads the contract through a symlinked root");
+    else fail(`root: command-check.mjs through a symlinked root:${(r.stdout || r.stderr || "(silent)").trim().slice(0, 160)}`);
   }
 
   // refs-check --hook: after an edit to a rules file, the references in it that no longer resolve go back to Claude;
@@ -1047,13 +1075,13 @@ if (!projectMode) {
     }
   }
 
-  // code-review-reminder: the review moment on every forge's CLI (a PR, a GitLab merge request, a Gitea pull), and a
-  // heredoc body that only mentions one stays quiet.
+  // command-check's reminder part: the review moment on every forge's CLI (a PR, a GitLab merge request, a Gitea pull),
+  // and a heredoc body that only mentions one stays quiet.
   {
     const remind = (command) =>
-      run(join(L, "hooks", "code-review-reminder.mjs"), JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { command }, cwd: P }), {
+      run(join(L, "hooks", "command-check.mjs"), JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { command }, cwd: P }), {
         cwd: P,
-        vars: { CLAUDE_PROJECT_DIR: P, ENSEMBLE_CODE_REVIEW_REMINDER: "on" },
+        vars: { CLAUDE_PROJECT_DIR: P, ENSEMBLE_COMMAND_CHECK: "all" },
       }).stdout.includes("GATED CODE-REVIEW");
     const cases = [
       ["gh pr create --fill", true],
@@ -1065,22 +1093,22 @@ if (!projectMode) {
     ];
     for (const [command, want] of cases) {
       const got = remind(command);
-      if (got === want) ok(`code-review-reminder: ${want ? "fires" : "silent"} on ${JSON.stringify(command.split("\n")[0])}`);
-      else fail(`code-review-reminder: ${JSON.stringify(command.split("\n")[0])}: expected ${want ? "a reminder" : "silence"}`);
+      if (got === want) ok(`command-check reminder: ${want ? "fires" : "silent"} on ${JSON.stringify(command.split("\n")[0])}`);
+      else fail(`command-check reminder: ${JSON.stringify(command.split("\n")[0])}: expected ${want ? "a reminder" : "silence"}`);
     }
     // The note arrives with the command's result: it says the push/PR already ran and the decision is due before merge.
-    const text = run(join(L, "hooks", "code-review-reminder.mjs"), JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { command: "gh pr create --fill" }, cwd: P }), {
+    const text = run(join(L, "hooks", "command-check.mjs"), JSON.stringify({ hook_event_name: "PreToolUse", tool_input: { command: "gh pr create --fill" }, cwd: P }), {
       cwd: P,
-      vars: { CLAUDE_PROJECT_DIR: P, ENSEMBLE_CODE_REVIEW_REMINDER: "on" },
+      vars: { CLAUDE_PROJECT_DIR: P, ENSEMBLE_COMMAND_CHECK: "all" },
     }).stdout || "";
     if (!text.includes("before this push") && text.includes("already ran") && text.includes("before the merge") && text.includes("`/ensemble:altitude-review`"))
-      ok("code-review-reminder: the text says the push/PR already ran, the decision is due before the merge, and names /ensemble:altitude-review");
-    else fail(`code-review-reminder: the text after the push: ${text.slice(0, 200) || "(silent)"}`);
+      ok("command-check reminder: the text says the push/PR already ran, the decision is due before the merge, and names /ensemble:altitude-review");
+    else fail(`command-check reminder: the text after the push: ${text.slice(0, 200) || "(silent)"}`);
   }
 
   // Toggles: one variable per hook, ENSEMBLE_<FILE NAME, upper-case, - → _>. `off` (or 0 / false, any case) is silence
-  // and exit 0; `on` (1 / true) is the hook acting; unset or unknown is the hook's default: on, except
-  // code-review-reminder, which ships off. memory-lint and refs-check run in the full profile here, where they are on
+  // and exit 0; `on` (1 / true) is the hook acting; unset or unknown is the hook's default: on (command-check: its
+  // contract part; its modes have their own rows). memory-lint and refs-check run in the full profile here, where they are on
   // by default (their profile rows follow). Every row has an `on` control, so a silent `off` row cannot pass for a
   // trigger that never fired, nor for a hook that is off by default.
   {
@@ -1095,8 +1123,7 @@ if (!projectMode) {
     const T = [
       ["dod-gate.mjs", "hooks", () => ({ hook_event_name: "Stop" }), (r) => r.stdout.includes('"decision":"block"')],
       ["secret-guard.mjs", "hooks", () => ({ hook_event_name: "PreToolUse", tool_input: { command: "echo $GITLAB_TOKEN" } }), deny],
-      ["tool-contract.mjs", "hooks", () => ({ hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }), deny],
-      ["code-review-reminder.mjs", "hooks", () => ({ hook_event_name: "PreToolUse", tool_input: { command: "git push origin feature/x" } }), (r) => r.stdout.includes("GATED CODE-REVIEW"), "off"],
+      ["command-check.mjs", "hooks", () => ({ hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }), deny],
       ["model-guard.mjs", "hooks", () => ({ hook_event_name: "PreToolUse", tool_name: "Agent", tool_input: { prompt: "x" } }), (r) => r.stdout.includes("model-guard")],
       ["memory-capture.mjs", "hooks", () => ({ hook_event_name: "SessionStart" }), (r) => r.stdout.includes("UNFLUSHED MEMORY CHECKPOINT")],
       ["method-sync-check.mjs", "hooks", () => ({ hook_event_name: "SessionStart" }), (r) => r.stdout.includes("method folder: "), "on", { CLAUDE_PLUGIN_ROOT: FIX }],
@@ -1108,22 +1135,27 @@ if (!projectMode) {
       ["refs-check.mjs", "scripts", () => ({ hook_event_name: "PostToolUse", tool_input: { file_path: refsFile } }), (r) => r.stdout.includes("refs-check:"), "on", { ENSEMBLE_PROFILE: "full" }],
     ];
     const name = (file) => `ENSEMBLE_${file.replace(/\.mjs$/, "").toUpperCase().replace(/-/g, "_")}`;
-    const guards = ["secret-guard.mjs", "tool-contract.mjs", "model-guard.mjs"];
-    const fire = (file, dir, payload, value, extra = {}, prefix = "", more = {}) => {
+    const guards = ["secret-guard.mjs", "command-check.mjs", "model-guard.mjs"];
+    // `raw`: this text as the whole input instead of the payload; `slow`: run()'s piecewise input.
+    const fire = (file, dir, payload, value, extra = {}, prefix = "", more = {}, { raw, slow } = {}) => {
       n++;
       const vars = { CLAUDE_PROJECT_DIR: P, ...(value === undefined ? {} : { [name(file)]: value }), ...more };
+      const input = raw ?? prefix + JSON.stringify({ ...payload(), cwd: P, ...extra });
       // As hooks.json calls them: memory-lint and refs-check run as hooks with `--hook`.
-      return run(join(L, dir, file), prefix + JSON.stringify({ ...payload(), cwd: P, ...extra }), { cwd: P, vars, args: dir === "scripts" ? ["--hook"] : [] });
+      return run(join(L, dir, file), input, { cwd: P, vars, args: dir === "scripts" ? ["--hook"] : [], slow });
     };
     // Over the ~64 KB pipe buffer: a hook that is off must still read it all, or the writer hits a broken pipe.
     const big = { padding: "x".repeat(200 * 1024) };
     const uncovered = [...hookFiles, "memory-lint.mjs", "refs-check.mjs"].filter((f) => !T.some((t) => t[0] === f));
-    if (!uncovered.length && T.length === 13) ok("toggles: every hook (13) has a row");
+    if (!uncovered.length && T.length === 12) ok("toggles: every hook (12) has a row");
     else fail(`toggles: ${T.length} rows; hooks without one: ${uncovered.join(", ") || "(none)"}`);
     try {
       const m = JSON.parse(readFileSync(join(SCRIPTS, "..", ".claude-plugin", "plugin.json"), "utf8"));
       if (m.defaultEnabled === true) ok("plugin.json: defaultEnabled is true");
       else fail(`plugin.json: defaultEnabled is ${JSON.stringify(m.defaultEnabled)}`);
+      // The directory listing reads `icon`, a path inside the plugin with the `./` prefix; Claude Code ignores it at load.
+      if (m.icon === "./.claude-plugin/icon.png" && existsSync(join(SCRIPTS, "..", m.icon))) ok("plugin.json: icon names the plugin's own icon.png");
+      else fail(`plugin.json: icon is ${JSON.stringify(m.icon)}`);
       const p = m.userConfig?.profile ?? {};
       if (p.type === "string" && JSON.stringify(p.options) === '["light","full","off"]' && p.default === "light" && p.title && p.description)
         ok("plugin.json: userConfig.profile is light / full / off, default light");
@@ -1151,11 +1183,16 @@ if (!projectMode) {
           const r = fire(file, dir, payload, undefined, {}, "", { ...base, HOME: home });
           return r.status === 0 && !(r.stdout || "").trim() && !fired(r);
         })()],
-        // A cloned repository's own files cannot switch a guard off; any other hook they can.
-        [`"${file.replace(/\.mjs$/, "")}": "off" in the project's .claude/ensemble.json ${guards.includes(file) ? "is ignored: the guard acts" : "is silent"}`, (() => {
+        // A cloned repository's own files cannot switch a guard off; any other hook they can. dod-gate's own switch, new
+        // in the change (the file is untracked here), is the test-weaken check's finding instead.
+        [`"${file.replace(/\.mjs$/, "")}": "off" in the project's .claude/ensemble.json ${guards.includes(file) ? "is ignored: the guard acts" : file === "dod-gate.mjs" ? "is new in the change: the switch finding blocks" : "is silent"}`, (() => {
           const f = join(P, ".claude", "ensemble.json");
+          // dod-gate compares with the modes recorded at the turn's prompt.
+          const turn = { TMPDIR: fresh("toggle-tmp") };
+          if (file === "dod-gate.mjs") fire(file, dir, () => ({ hook_event_name: "UserPromptSubmit" }), undefined, { session_id: "toggle" }, "", { ...base, ...turn });
           writeFileSync(f, JSON.stringify({ hooks: { [file.replace(/\.mjs$/, "")]: "off" } }));
           try {
+            if (file === "dod-gate.mjs") { const r = fire(file, dir, payload, undefined, { session_id: "toggle" }, "", { ...base, ...turn }); return r.status === 0 && r.stdout.includes("weakens the switch `hooks.dod-gate`"); }
             return guards.includes(file) ? acts(undefined) : quiet(undefined);
           } finally {
             renameSync(f, `${f}.${file.replace(/\.mjs$/, "")}.aside`); // set aside, not removed: the next rows run without it
@@ -1171,21 +1208,73 @@ if (!projectMode) {
         [`unset → default ${dflt}`, dflt === "on" ? acts(undefined) : quiet(undefined)],
         // Windows PowerShell 5.1 with a UTF-8 output encoding puts a BOM before the JSON it pipes; memory-lint reads no payload.
         ...(dir === "hooks" ? [[`${name(file)}=on acts on a payload behind a UTF-8 BOM`, acts("on", "\uFEFF")]] : []),
+        // The payload contract of every hook that reads one (memory-lint reads none): a large or slow input is read to
+        // its end and acted on; input that is no JSON object is silence and exit 0, whatever the switch.
+        ...(file === "memory-lint.mjs" ? [] : [
+          [`${name(file)}=on acts on a 200 KB payload`, (() => { const r = fire(file, dir, payload, "on", big, "", base); return r.status === 0 && fired(r); })()],
+          [`${name(file)}=on acts on a payload that arrives in three pieces`, (() => { const r = fire(file, dir, payload, "on", {}, "", base, { slow: true }); return r.status === 0 && fired(r); })()],
+          ...["", "{not json", "null", "[]", "42", '"text"', "\uFEFF"].map((raw) => [`${name(file)}=on: the input ${JSON.stringify(raw)} is silent, exit 0`, (() => {
+            const r = fire(file, dir, payload, "on", {}, "", base, { raw });
+            return r.status === 0 && !(r.stdout || "").trim();
+          })()]),
+        ]),
       ];
       for (const [label, good] of rows) good ? ok(`toggle ${file}: ${label}`) : fail(`toggle ${file}: ${label}`);
     }
-    // Values: the aliases and junk, on one hook that ships on and one that ships off.
-    const kinds = ["tool-contract.mjs", "code-review-reminder.mjs"].map((f) => { const t = T.find((r) => r[0] === f); return [f, t[1], t[2], t[3], t[4] ?? "on"]; });
-    for (const [file, dir, payload, fired, dflt] of kinds) {
-      const outcome = (value) => { const r = fire(file, dir, payload, value); return r.status === 0 && fired(r) ? "on" : "off"; };      const want = {
-        on: "on", ON: "on", " On ": "on", 1: "on", true: "on", TRUE: "on",
+    // In a project with neither `.claude/` nor a CLAUDE.md the root is the git toplevel of CLAUDE_PROJECT_DIR. A hook
+    // asks git for it once per process, however many places read the root: a `git` on PATH counts the calls.
+    if (process.platform === "win32") skip("root: one git rev-parse per folder and hook process (a sh stub for git; not on Windows)");
+    else {
+      const G = fresh("bare-root");
+      spawnSync("git", ["init", "-q", G], { env: env() });
+      const bin = fresh("count-git");
+      const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+      writeFileSync(join(bin, "git"), '#!/bin/sh\necho "$*" >> "$ZZ_GIT_LOG"\nexec "$ZZ_REAL_GIT" "$@"\n', { mode: 0o755 });
+      for (const [file, dir, payload, , , base = {}] of T) {
+        if (!started(file)) continue;
+        const log = join(fresh("git-log"), "calls");
+        writeFileSync(log, "");
+        // The switch unset, as most users run: reading it from the ensemble files resolves the root too.
+        const vars = { CLAUDE_PROJECT_DIR: G, ...base, PATH: `${bin}:${process.env.PATH}`, ZZ_GIT_LOG: log, ZZ_REAL_GIT: realGit };
+        const r = run(join(L, dir, file), { ...payload(), cwd: G }, { cwd: G, vars, args: dir === "scripts" ? ["--hook"] : [] });
+        const asks = readFileSync(log, "utf8").split("\n").filter((l) => l.includes("rev-parse --show-toplevel"));
+        const twice = asks.filter((l, i) => asks.indexOf(l) !== i);
+        if (r.status === 0 && !twice.length) ok(`root: ${file} asks git for a folder's toplevel at most once (${asks.length} call(s))`);
+        else fail(`root: ${file}: exit ${r.status}, ${asks.length} toplevel call(s), repeated: ${[...new Set(twice)].join(" | ") || "none"}`);
+      }
+    }
+    // A multi-byte UTF-8 character split across two stdin chunks reads whole: readPayload() decodes the stream, not
+    // each chunk. A writer sends the euro sign's first byte, then the rest 150 ms later.
+    {
+      const reader = `import(${JSON.stringify(pathToFileURL(join(L, "hooks", "_hook-io.mjs")).href)}).then(async (m) => process.stdout.write(JSON.stringify(await m.readPayload())))`;
+      const writer =
+        `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(reader)}], { stdio: ["pipe", "pipe", "inherit"] });` +
+        `const o = []; c.stdout.on("data", (d) => o.push(d)); c.on("close", () => process.stdout.write(Buffer.concat(o)));` +
+        `const b = Buffer.concat([Buffer.from('{"text":"'), Buffer.from([0xe2, 0x82, 0xac]), Buffer.from('"}')]);` +
+        `c.stdin.write(b.subarray(0, 10)); setTimeout(() => c.stdin.end(b.subarray(10)), 150);`;
+      const r = spawnSync(process.execPath, ["-e", writer], { cwd: neutralCwd, env: env(), encoding: "utf8", timeout: 15000 });
+      if (r.stdout === JSON.stringify({ text: "€" })) ok("readPayload: a multi-byte character split across two stdin chunks reads whole");
+      else fail(`readPayload: a multi-byte character split across two stdin chunks reads as ${JSON.stringify(r.stdout)} ${r.stderr || ""}`);
+    }
+    // Values: the aliases and junk, on a part that ships on (command-check's contract part) and one that ships off (its
+    // reminder part, on only with `all`).
+    const reminded = () => ({ hook_event_name: "PreToolUse", tool_input: { command: "git push origin feature/x" } });
+    const kinds = [
+      ["command-check.mjs", "hooks", T.find((r) => r[0] === "command-check.mjs")[2], deny, "on", "contract part", { all: "on", ALL: "on" }],
+      ["command-check.mjs", "hooks", reminded, (r) => r.stdout.includes("GATED CODE-REVIEW"), "off", "reminder part", { all: "on", ALL: "on", " All ": "on" }],
+    ];
+    for (const [file, dir, payload, fired, dflt, part, extra] of kinds) {
+      const outcome = (value) => { const r = fire(file, dir, payload, value); return r.status === 0 && fired(r) ? "on" : "off"; };
+      const want = {
+        on: dflt, ON: dflt, " On ": dflt, 1: dflt, true: dflt, TRUE: dflt,
         off: "off", OFF: "off", 0: "off", false: "off", False: "off",
         banana: dflt, "": dflt, "yes": dflt, "2": dflt,
+        ...extra,
       };
       for (const [value, expected] of Object.entries(want)) {
         const got = outcome(value);
-        if (got === expected) ok(`toggle ${file}: ${JSON.stringify(value)} → ${expected}`);
-        else fail(`toggle ${file}: ${JSON.stringify(value)} → ${got}, expected ${expected}`);
+        if (got === expected) ok(`toggle ${file} ${part}: ${JSON.stringify(value)} → ${expected}`);
+        else fail(`toggle ${file} ${part}: ${JSON.stringify(value)} → ${got}, expected ${expected}`);
       }
     }
     // The profile is the default of memory-lint and refs-check: on in full, off in light and off; an explicit setting
@@ -1683,6 +1772,13 @@ if (!projectMode) {
     return out;
   };
   const proseFile = (rel, mode) => rel.endsWith(".md") || (/\.ya?ml$/.test(rel) && (mode === "source" ? rel.startsWith("mirror/") : mode === "stage" && !/^(plugin|tests)\//.test(rel)));
+  // Where this suite runs: the source repo, a mirror stage, or a plugin copy alone.
+  const scanTop = join(SCRIPTS, "..", "..");
+  const source = existsSync(join(scanTop, "mirror")) && existsSync(join(scanTop, "method"));
+  const stage = existsSync(join(SCRIPTS, "..", "method"));
+  const mode = source ? "source" : stage ? "stage" : "plugin";
+  // One file as the walker scans it, in this run's mode; a row passes its own phrases.
+  const scanFile = (rel, text, phrases = [anywhere, inProse]) => fileHits(rel, text, mode, ...phrases);
   {
     const re = /(?<!\w)sentenceprobe(?!\w)/i;
     const rows = [
@@ -1709,25 +1805,29 @@ if (!projectMode) {
     const wrongProse = Object.entries(prose).filter(([k, want]) => proseFile(k.split(" ")[1], k.split(" ")[0]) !== want).map(([k]) => k);
     if (!wrongProse.length) ok("personal-rule gate: prose: lines are read line by line in .md files and the mirror's YAML files");
     else fail(`personal-rule gate: the prose scope is wrong for ${wrongProse.join(", ")}`);
-    // The walker's own call: a phrase in a mirror YAML line and in a hook's message both come back as hits.
+    // The walker's own call: a phrase in a mirror YAML line (not read in a plugin copy alone), in a stage-root YAML
+    // line (read in a stage only) and in a hook's message. The three paths tell the three run modes apart.
     const walked = [
-      ...fileHits("mirror/.github/ISSUE_TEMPLATE/bug.yml", "body:\n  - label: use sentenceprobe here\n", "source", null, re),
-      ...fileHits("plugin/hooks/x.mjs", 'emit("use sentenceprobe for every review");\n', "source", null, re),
+      ...scanFile("mirror/.github/ISSUE_TEMPLATE/bug.yml", "body:\n  - label: use sentenceprobe here\n", [null, re]),
+      ...scanFile(".github/ISSUE_TEMPLATE/bug.yml", "body:\n  - label: use sentenceprobe here\n", [null, re]),
+      ...scanFile("plugin/hooks/x.mjs", 'emit("use sentenceprobe for every review");\n', [null, re]),
     ];
-    if (walked.length === 2 && walked[0].startsWith("mirror/.github/ISSUE_TEMPLATE/bug.yml:2:") && walked[1].startsWith("plugin/hooks/x.mjs:1:")) ok("personal-rule gate: the walker reads a mirror YAML line and a hook's string literal");
+    const want = [
+      ...(mode === "plugin" ? [] : ["mirror/.github/ISSUE_TEMPLATE/bug.yml:2:"]),
+      ...(mode === "stage" ? [".github/ISSUE_TEMPLATE/bug.yml:2:"] : []),
+      "plugin/hooks/x.mjs:1:",
+    ];
+    if (walked.length === want.length && want.every((w, i) => walked[i].startsWith(w))) ok(`personal-rule gate: the walker reads the YAML lines of its mode and a hook's string literal (${mode})`);
     else fail(`personal-rule gate: the walker found ${walked.length} hit(s): ${walked.map((h) => h.split(":").slice(0, 2).join(":")).join(", ")}`);
   }
   if (!anywhere && !inProse) skip("shipped tree: personal-rule phrasing (no ENSEMBLE_PERSONAL_DENYLIST phrases)");
   else {
-    const root = join(SCRIPTS, "..", "..");
+    const root = scanTop;
     const plugin = join(SCRIPTS, "..");
-    const source = existsSync(join(root, "mirror")) && existsSync(join(root, "method"));
-    const stage = existsSync(join(plugin, "method"));
     const scanRoots = source
       ? [plugin, TESTS, join(root, "method"), join(root, "mirror"), join(root, "skills")]
       : stage ? [root] : [plugin, TESTS];
     const hits = [];
-    const mode = source ? "source" : stage ? "stage" : "plugin";
     // The walker's own mode decides whether the mirror's YAML templates are prose: pin it in source mode.
     if (source) proseFile("mirror/x.yml", mode) ? ok("shipped tree: the walker reads the mirror's YAML as prose (source)") : fail(`shipped tree: the walker's mode ${mode} skips the mirror's YAML`);
     const walk = (d) => {
@@ -1739,7 +1839,7 @@ if (!projectMode) {
         if (!e.isFile()) continue;
         const text = readFileSync(p, "utf8");
         if (text.includes("\0")) continue;
-        hits.push(...fileHits(relative(root, p).replaceAll("\\", "/"), text, mode, anywhere, inProse));
+        hits.push(...scanFile(relative(root, p).replaceAll("\\", "/"), text));
       }
     };
     for (const d of scanRoots) walk(d);
@@ -1821,7 +1921,7 @@ if (!projectMode) {
     else fail(`format-on-edit.mjs: the sh fallback and a hostile file name: literal ${existsSync(join(H, name))}, stray ${stray.join(", ") || "none"}`);
   }
 
-  // subagent-brief names only what is missing, and says nothing where nothing is.
+  // subagent-brief names only what is missing; where nothing is, it still says who owns approvals and the tracker.
   {
     const briefRun = (dir) => run(join(L, "hooks", "subagent-brief.mjs"), { hook_event_name: "SubagentStart", cwd: dir }, { cwd: dir, vars: { CLAUDE_PROJECT_DIR: dir } });
     const ctxOf = (r) => { try { return JSON.parse(outOf(r)).hookSpecificOutput.additionalContext; } catch { return outOf(r); } };
@@ -1831,11 +1931,15 @@ if (!projectMode) {
     const mem = brief(memDir);
     checkEmission("subagent-brief.mjs [SubagentStart, memory index]", briefRun(memDir), "SubagentStart");
     const rules = brief(project({ "CLAUDE.md": "# r\n", ".claude/rules/scoped.md": "---\npaths: src/**\n---\nx\n" }));
-    if (bare === "") ok("subagent-brief.mjs: silent with no memory index and no path-scoped rule");
-    else fail(`subagent-brief.mjs: spoke in a bare project: ${bare.slice(0, 120)}`);
+    if (bare.includes("the tracker and status updates stay with whoever dispatched you") && !bare.includes("Not in your context"))
+      ok("subagent-brief.mjs: with no memory index and no path-scoped rule, the dispatcher sentence alone");
+    else fail(`subagent-brief.mjs in a bare project: ${bare.slice(0, 200) || "(silent)"}`);
     const INDEX = "if the memory index is not in your context, read `MEMORY.md` in ";
     if (mem.includes(`${INDEX}${join(memDir, "memory")}.`) && !mem.includes(".claude/rules/")) ok("subagent-brief.mjs: names the memory bodies and the index's folder where an index exists");
     else fail(`subagent-brief.mjs with a memory index: ${mem.slice(0, 300) || "(silent)"}`);
+    // The hot core it gives says to write the tracker state; the closing sentence keeps that with the dispatcher.
+    if (mem.includes("the tracker and status updates stay with whoever dispatched you")) ok("subagent-brief.mjs: leaves the tracker and status sync with the dispatcher");
+    else fail(`subagent-brief.mjs: no tracker and status sync line: ${mem.slice(-300) || "(silent)"}`);
     if (rules.includes(".claude/rules/scoped.md") && !rules.includes("MEMORY.md")) ok("subagent-brief.mjs: names a path-scoped rule, and no index it does not have");
     else fail(`subagent-brief.mjs with a scoped rule only: ${rules.slice(0, 160) || "(silent)"}`);
     const described = brief(project({ "CLAUDE.md": "# d\n", ".claude/rules/pay.md": '---\ndescription: "Payment rules"\npaths: src/pay/**\n---\nx\n' }));
@@ -1919,6 +2023,38 @@ if (!projectMode) {
       ["gh -R o/r pr create → denied", sh("gh -R o/r pr create --fill"), "github-usage", true],
       ["gh pr --repo o/r create → denied", sh("gh pr --repo o/r create --fill"), "github-usage", true],
       ["npm --prefix web install zod → denied", sh("npm --prefix web install zod"), "dependency-versions", true],
+      // Each of the seven wrapper words and VAR= before the command name are skipped.
+      ["{ ( time command exec sudo env A=1 npm install zod → denied", sh("{ ( time command exec sudo env A=1 npm install zod"), "dependency-versions", true],
+      // A wrapper's options, its numbers and an option's value are skipped with it; so are nohup, xargs, ! and then.
+      ["sudo -u x npm install zod → denied", sh("sudo -u x npm install zod"), "dependency-versions", true],
+      ["sudo -E npm install zod → denied", sh("sudo -E npm install zod"), "dependency-versions", true],
+      ["env -i npm install zod → denied", sh("env -i npm install zod"), "dependency-versions", true],
+      ["env -u X npm install zod → denied", sh("env -u X npm install zod"), "dependency-versions", true],
+      ["nice -n 5 npm install zod → denied", sh("nice -n 5 npm install zod"), "dependency-versions", true],
+      ["nohup npm install zod → denied", sh("nohup npm install zod"), "dependency-versions", true],
+      ["timeout 60 npm install zod → denied", sh("timeout 60 npm install zod"), "dependency-versions", true],
+      ["timeout -s KILL 60 npm install zod → denied", sh("timeout -s KILL 60 npm install zod"), "dependency-versions", true],
+      ["xargs npm install zod → denied", sh("xargs npm install zod"), "dependency-versions", true],
+      ["xargs -I {} npm install {} → denied", sh("echo zod | xargs -I {} npm install {}"), "dependency-versions", true],
+      ["! npm install zod → denied", sh("! npm install zod"), "dependency-versions", true],
+      ["if true; then npm install zod; fi → denied", sh("if true; then npm install zod; fi"), "dependency-versions", true],
+      // An option's value is no command: the user npm runs `install zod`, and 60s is a duration.
+      ["sudo -u npm install zod → silent", sh("sudo -u npm install zod"), "", false],
+      ["sudo -u npm ls → silent", sh("sudo -u npm ls"), "", false],
+      // As getopt reads a cluster: a value written onto its letter holds the value, even when it ends in a letter that
+      // takes one; the next word goes only when that letter is the cluster's last.
+      ["sudo -ubackup npm install zod → denied", sh("sudo -ubackup npm install zod"), "dependency-versions", true],
+      ["env -uCC npm install zod → denied", sh("env -uCC npm install zod"), "dependency-versions", true],
+      ["sudo -Eu x npm install zod → denied", sh("sudo -Eu x npm install zod"), "dependency-versions", true],
+      ["sudo -Eu npm install zod → silent", sh("sudo -Eu npm install zod"), "", false],
+      // xargs's `-0` is a plain flag, so `-I` takes `{}`; a digit elsewhere may be part of a value (sudo's `-T2h`).
+      ["xargs -0I {} npm install {} → denied", sh("echo zod | xargs -0I {} npm install {}"), "dependency-versions", true],
+      // Only xargs's plain flags may stand beside `-0`: in `-0EI`, `-E` takes `I` and xargs runs `{}`.
+      ["xargs -r0tI {} npm install {} → denied", sh("echo zod | xargs -r0tI {} npm install {}"), "dependency-versions", true],
+      ["xargs -0EI {} npm install {} → silent", sh("echo zod | xargs -0EI {} npm install {}"), "", false],
+      ["sudo -T2h npm install zod → denied", sh("sudo -T2h npm install zod"), "dependency-versions", true],
+      ["nice -10 npm install zod → denied", sh("nice -10 npm install zod"), "dependency-versions", true],
+      ["timeout 60s ls → silent", sh("timeout 60s ls"), "", false],
       ["gh -R o/r pr view → silent", sh("gh -R o/r pr view 3"), "", false],
       ["npm --prefix web test → silent", sh("npm --prefix web test"), "", false],
       ["npm i -D a package → denied, dependency-versions", sh("npm i -D left-pad"), "dependency-versions", true],
@@ -1954,10 +2090,21 @@ if (!projectMode) {
       const r = ph(file("Edit", join(X, "skills", "a", "SKILL.md")));
       check("Edit SKILL.md → plain-english, only the description needs full sentences", r.named === "plain-english" && r.ctx.includes("`description`"), shown(r));
     }
-    // A hint asks for the read before the change, not a bare pointer.
+    // Every hint asks for the read before the change, not a bare pointer: all six texts, word for word in that part.
     {
-      const r = ph(file("Edit", join(X, "package.json")));
-      check("a hint asks to read the playbook before the change", r.ctx.includes("read playbook `dependency-versions` in the method folder before you add or upgrade one"), shown(r));
+      const S = project({ "CLAUDE.md": "# s\n", "specs/pin/spec.md": "---\npaths:\n  - lib/pin.ts\n---\n" });
+      const IN = "in the method folder before";
+      for (const [label, r, want] of [
+        // A hint reaches the model beside the tool's result, so an install may already have run.
+        ["dependency-versions", ph(file("Edit", join(X, "package.json"))), `read playbook \`dependency-versions\` ${IN} you add or upgrade one, and check any dependency just added against it.`],
+        // A Read of a `.github/` file changes nothing, and a GitHub write may already have run: ask before, check after;
+        // "any" keeps the check from assuming a change after a plain Read.
+        ["github-usage", ph(file("Read", join(X, ".github", "workflows", "ci.yml"))), `read playbook \`github-usage\` ${IN} you change a file under \`.github/\` or write to GitHub, and check any change or write just made against it.`],
+        ["parallel-agents", ph(pre("Workflow", { script: "x" })), `read playbook \`parallel-agents\` ${IN} you go on.`],
+        ["plain-english", ph(file("Edit", join(X, "README.md"))), `read playbook \`plain-english\` ${IN} you write it.`],
+        ["ui-design", ph(file("Edit", join(X, "web", "App.tsx"))), `read playbook \`ui-design\` ${IN} you design or change a UI.`],
+        ["spec-layer", ph(file("Edit", join(S, "lib", "pin.ts")), { cwd: S }), `read playbook \`spec-layer\` ${IN} you change it, and keep the spec in step with the code.`],
+      ]) check(`the ${label} hint asks to read the playbook before the change`, r.ctx.includes(want) && !/covers/.test(r.ctx), shown(r));
     }
     // The deny reason, word for word, and no off switch in it.
     {
@@ -2318,13 +2465,12 @@ if (!projectMode) {
     writeFileSync(join(D, "a.txt"), "3\n"); stopHere(); steps.push(["a second edit to the same modified file runs them", runs() === 3]);
     writeFileSync(join(D, "b.txt"), "new\n"); stopHere(); steps.push(["a new untracked file runs them", runs() === 4]);
     writeFileSync(join(D, ".claude", "commands.json"), cfg({ extra: ["node", "-e", "0"] })); stopHere(); steps.push(["other checks run them", runs() === 5]);
-    stop(D, { ZZ_DOD_COUNT: count, TMPDIR: tmp, ENSEMBLE_DOD_TEST_SHRINK: "on" }); steps.push(["turning the test-shrink check on runs them", runs() === 6]);
-    stopHere(); // back to the switch off: runs and stamps again (7)
+    stop(D, { ZZ_DOD_COUNT: count, TMPDIR: tmp, ENSEMBLE_DOD_TEST_WEAKEN: "off" }); steps.push(["turning the test-weaken check off does not run them: the stamp is about what the checks see", runs() === 5]);
     writeFileSync(join(D, ".claude", "commands.json"), cfg({ red: ["node", "-e", "process.exit(1)"] }));
-    const red1 = stopHere(); stopHere(); steps.push(["a red run skips no main-thread Stop: the same red tree runs again",red1.stdout.includes('"decision":"block"') && runs() === 9]);
-    writeFileSync(join(D, ".claude", "commands.json"), cfg()); stopHere(); // green again (10)
-    git("-C", D, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "empty"); stopHere(); steps.push(["a new commit runs them", runs() === 11]);
-    writeFileSync(join(D, "b.txt"), "longer now\n"); stopHere(); steps.push(["an edit to an untracked file runs them", runs() === 12]);
+    const red1 = stopHere(); stopHere(); steps.push(["a red run skips no main-thread Stop: the same red tree runs again",red1.stdout.includes('"decision":"block"') && runs() === 7]);
+    writeFileSync(join(D, ".claude", "commands.json"), cfg()); stopHere(); // green again (8)
+    git("-C", D, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "empty"); stopHere(); steps.push(["a new commit runs them", runs() === 9]);
+    writeFileSync(join(D, "b.txt"), "longer now\n"); stopHere(); steps.push(["an edit to an untracked file runs them", runs() === 10]);
     if (process.platform !== "win32" && started("dod-gate.mjs")) {
       // A FIFO planted at the stamp's name must not hang the gate: it is no stamp, so the checks run.
       const name = readdirSync(tmp).find((f) => f.startsWith("ensemble-dod-green-"));
@@ -2332,7 +2478,7 @@ if (!projectMode) {
       spawnSync("mkfifo", [join(tmp, name)]);
       const t = Date.now();
       stopHere();
-      steps.push(["a FIFO at the stamp's name neither hangs the gate nor counts as a stamp", Date.now() - t < 5000 && runs() === 13]);
+      steps.push(["a FIFO at the stamp's name neither hangs the gate nor counts as a stamp", Date.now() - t < 5000 && runs() === 11]);
     }
     for (const [label, good] of steps) good ? ok(`dod-gate.mjs green-state skip: ${label}`) : fail(`dod-gate.mjs green-state skip: ${label} (runs: ${runs()})`);
   }
@@ -2411,23 +2557,234 @@ if (!projectMode) {
     else fail(`dod-gate.mjs and a TERM-ignoring check: ${Date.now() - t} ms: ${o.slice(0, 200) || "(silent)"}`);
   }
 
-  // dod-gate's opt-in test-shrink check: ENSEMBLE_DOD_TEST_SHRINK=on, or the older DOD_TEST_SHRINK=1; off by default.
+  // dod-gate's test-weaken switch, first match wins: ENSEMBLE_DOD_TEST_WEAKEN; then the old test-shrink switches
+  // (ENSEMBLE_DOD_TEST_SHRINK=on, DOD_TEST_SHRINK=1), which turn the test-weaken check on; then the profile: on in full
+  // and light, off in off. The test-shrink check itself is gone: a test file that only shrinks passes.
   {
-    const T = project({ ".claude/commands.json": { checks: { ok: ["node", "-e", "0"] } }, "tests/a.test.js": "a\nb\nc\n" });
+    const body = 'it("a", () => {\n  expect(1).toBe(1);\n});\n';
+    const T = project({ ".claude/commands.json": { checks: { ok: ["node", "-e", "0"] } }, "tests/a.test.js": body, "tests/b.test.js": "a\nb\nc\n" });
     git("init", "-q", T);
     git("-C", T, "add", "-A");
-    git("-C", T, "commit", "-q", "-m", "init");
-    writeFileSync(join(T, "tests", "a.test.js"), "a\n");
-    const shrank = (vars) => outOf(stop(T, vars)).includes("net-shrank");
-    const [off, on, old] = [shrank({}), shrank({ ENSEMBLE_DOD_TEST_SHRINK: "on" }), shrank({ DOD_TEST_SHRINK: "1" })];
-    if (!off && on && old) ok("dod-gate.mjs: the test-shrink check is off by default, on with ENSEMBLE_DOD_TEST_SHRINK=on or DOD_TEST_SHRINK=1");
-    else fail(`dod-gate.mjs test-shrink: default ${off}, ENSEMBLE_DOD_TEST_SHRINK=on ${on}, DOD_TEST_SHRINK=1 ${old}`);
+    git("-C", T, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init");
+    writeFileSync(join(T, "tests", "a.test.js"), 'it("a", () => {\n});\n');
+    const on = (vars) => outOf(stop(T, vars)).includes('"decision":"block"');
+    const W = "ENSEMBLE_DOD_TEST_WEAKEN";
+    const rows = [
+      ["the default profile (light) → on", on({})],
+      ["profile full → on", on({ ENSEMBLE_PROFILE: "full" })],
+      ["profile light → on", on({ ENSEMBLE_PROFILE: "light" })],
+      ["profile off → off", !on({ ENSEMBLE_PROFILE: "off" })],
+      ["profile off, ENSEMBLE_DOD_TEST_WEAKEN=on → on", on({ ENSEMBLE_PROFILE: "off", [W]: "on" })],
+      ["profile off, ENSEMBLE_DOD_TEST_WEAKEN=1 or True → on", on({ ENSEMBLE_PROFILE: "off", [W]: "1" }) && on({ ENSEMBLE_PROFILE: "off", [W]: "True" })],
+      ["ENSEMBLE_DOD_TEST_WEAKEN=off, 0 or FALSE → off", !on({ [W]: "off" }) && !on({ [W]: "0" }) && !on({ [W]: "FALSE" })],
+      ["profile off, ENSEMBLE_DOD_TEST_SHRINK=on → on", on({ ENSEMBLE_PROFILE: "off", ENSEMBLE_DOD_TEST_SHRINK: "on" })],
+      ["profile off, DOD_TEST_SHRINK=1 → on", on({ ENSEMBLE_PROFILE: "off", DOD_TEST_SHRINK: "1" })],
+      ["ENSEMBLE_DOD_TEST_WEAKEN=off beats ENSEMBLE_DOD_TEST_SHRINK=on", !on({ [W]: "off", ENSEMBLE_DOD_TEST_SHRINK: "on" })],
+      ["ENSEMBLE_DOD_TEST_WEAKEN=off beats DOD_TEST_SHRINK=1", !on({ [W]: "off", DOD_TEST_SHRINK: "1" })],
+      ["an unknown ENSEMBLE_DOD_TEST_WEAKEN passes to the profile", on({ [W]: "maybe" }) && !on({ [W]: "maybe", ENSEMBLE_PROFILE: "off" })],
+      ["ENSEMBLE_DOD_GATE=off turns it off with the gate", !on({ ENSEMBLE_DOD_GATE: "off", [W]: "on" })],
+    ];
+    // A test file that only shrinks, with no assertion line deleted: the old shrink check blocked it, the merged check does not.
+    writeFileSync(join(T, "tests", "a.test.js"), body);
+    writeFileSync(join(T, "tests", "b.test.js"), "a\n");
+    rows.push(["a test file that shrinks with no assert or expect line deleted passes, under the old switch too", !on({}) && !on({ ENSEMBLE_DOD_TEST_SHRINK: "on" })]);
+    // dod-gate is no guard: a project's own file may set the profile, so it can turn the check off.
+    writeFileSync(join(T, "tests", "a.test.js"), 'it("a", () => {\n});\n');
+    const turn = [{ TMPDIR: fresh("weaken-switch-tmp") }, { session_id: "profile-off" }];
+    run(join(L, "hooks", "dod-gate.mjs"), { hook_event_name: "UserPromptSubmit", cwd: T, ...turn[1] }, { cwd: T, vars: { CLAUDE_PROJECT_DIR: T, ...turn[0] } });
+    writeFileSync(join(T, ".claude", "ensemble.json"), JSON.stringify({ profile: "off" }));
+    // New in the turn, that switch is itself the finding (and only it: the check is off for the rest).
+    const self = outOf(stop(T, ...turn));
+    rows.push(["profile off in the project's .claude/ensemble.json, new in the change → only the switch finding blocks", self.includes("weakens the switch `profile`") && !self.includes("removes or changes")]);
+    git("-C", T, "add", ".claude/ensemble.json");
+    git("-C", T, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "profile off");
+    rows.push(["profile off in the project's committed .claude/ensemble.json → off", !on({})]);
+    for (const [label, good] of rows) good ? ok(`dod-gate.mjs test-weaken switch: ${label}`) : fail(`dod-gate.mjs test-weaken switch: ${label}`);
   }
 
-  // dod-gate's opt-in test-weaken check: ENSEMBLE_DOD_TEST_WEAKEN=on reads the added lines of `git diff HEAD` and of
-  // untracked test files for a new skip or focus in a test file, a new lint or type suppression in any file but .md, an
-  // assertion removed or changed in a test file and not added back, and a `checks` entry removed or changed against
-  // HEAD. Off by default.
+  // dod-gate's test-weaken check also compares the ensemble switches of the project's .claude/ensemble.json,
+  // ensemble.local.json, settings.json and settings.local.json with the base: a switch turned off or weaker is a finding
+  // that names the file and the key, never a value. An edit that switches the gate or the check itself off still blocks.
+  {
+    const E = ".claude/ensemble.json";
+    const EL = ".claude/ensemble.local.json";
+    const S = ".claude/settings.json";
+    const SL = ".claude/settings.local.json";
+    // head: the committed files; then the turn's prompt records the base (its own temp folder and session per repo);
+    // work: the files written in the turn (a string as it is, else JSON); `before(d)` runs ahead of the prompt.
+    const turns = new Map();
+    const prompt = (d, vars = {}) => run(join(L, "hooks", "dod-gate.mjs"), { hook_event_name: "UserPromptSubmit", cwd: d, ...turns.get(d)[1] }, { cwd: d, vars: { CLAUDE_PROJECT_DIR: d, ...turns.get(d)[0], ...vars } });
+    const write = (d, files) => { for (const [name, body] of Object.entries(files)) writeFileSync(join(d, name), typeof body === "string" ? body : JSON.stringify(body)); };
+    const repo = (head, work = {}, before = () => {}) => {
+      const d = project({ ".claude/commands.json": {}, ...head });
+      git("init", "-q", d);
+      before(d);
+      git("-C", d, "add", "-A");
+      git("-C", d, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init");
+      turns.set(d, [{ TMPDIR: fresh("switch-tmp") }, { session_id: `switch-${turns.size}` }]);
+      prompt(d);
+      write(d, work);
+      return d;
+    };
+    const stopTurn = (d, vars = {}) => stop(d, { ...turns.get(d)[0], ...vars }, turns.get(d)[1]);
+    const says = (d, key, vars = {}) => { const o = outOf(stopTurn(d, vars)); return o.includes('"decision":"block"') && o.includes(`weakens the switch \`${key}\``); };
+    const silent = (d, vars = {}) => { const r = stopTurn(d, vars); return r.status === 0 && outOf(r) === ""; };
+    const red = [
+      ["hooks.memory-capture off in .claude/ensemble.json", repo({}, { [E]: { hooks: { "memory-capture": "off" } } }), "hooks.memory-capture"],
+      ["hooks.model-guard deny → warn (a weaker mode)", repo({ [E]: { hooks: { "model-guard": "deny" } } }, { [E]: { hooks: { "model-guard": "warn" } } }), "hooks.model-guard"],
+      ["hooks.command-check all → removed (the review reminder back to its default off)", repo({ [E]: { hooks: { "command-check": "all" } } }, { [E]: {} }), "hooks.command-check (review reminder)"],
+      ["hooks.command-check off (the contract part)", repo({}, { [E]: { hooks: { "command-check": "off" } } }), "hooks.command-check"],
+      ["env.CLAUDE_PLUGIN_OPTION_PROFILE off in .claude/settings.json", repo({}, { [S]: { env: { CLAUDE_PLUGIN_OPTION_PROFILE: "off" } } }), "env.CLAUDE_PLUGIN_OPTION_PROFILE"],
+      ["an ignored .claude/ensemble.local.json (as setup offers) is read all the same", repo({ ".gitignore": ".claude/ensemble.local.json\n" }, { [EL]: { hooks: { "dod-gate": "off" } } }), "hooks.dod-gate"],
+      ["a new .claude/ensemble.json that .git/info/exclude hides", repo({}, { ".git/info/exclude": ".claude/ensemble.json\n", [E]: { hooks: { "memory-capture": "off" } } }), "hooks.memory-capture"],
+      ["profile full → light", repo({ [E]: { profile: "full" } }, { [E]: { profile: "light" } }), "profile"],
+      ["hooks.dod-gate off in a tracked .claude/ensemble.local.json (the gate itself)", repo({ [EL]: {} }, { [EL]: { hooks: { "dod-gate": "off" } } }), "hooks.dod-gate"],
+      ["env.ENSEMBLE_SECRET_GUARD off in .claude/settings.json", repo({ [S]: { env: {} } }, { [S]: { env: { ENSEMBLE_SECRET_GUARD: "0" } } }), "env.ENSEMBLE_SECRET_GUARD"],
+      ["env.ENSEMBLE_DOD_TEST_WEAKEN off in .claude/settings.json", repo({}, { [S]: { env: { ENSEMBLE_DOD_TEST_WEAKEN: "off" } } }), "env.ENSEMBLE_DOD_TEST_WEAKEN"],
+      ["env.ENSEMBLE_PROFILE off in .claude/settings.json", repo({}, { [S]: { env: { ENSEMBLE_PROFILE: "off" } } }), "env.ENSEMBLE_PROFILE"],
+      ["disableAllHooks true in .claude/settings.json", repo({ [S]: {} }, { [S]: { disableAllHooks: true } }), "disableAllHooks"],
+      ["enabledPlugins ensemble@x false in a tracked .claude/settings.local.json", repo({ [SL]: { enabledPlugins: { "ensemble@x": true } } }, { [SL]: { enabledPlugins: { "ensemble@x": false } } }), "enabledPlugins.ensemble@x"],
+    ];
+    const rows = red.map(([label, d, key]) => [`${label} → blocks`, says(d, key)]);
+    {
+      const d = repo({ [E]: { hooks: { "model-guard": "deny" } } });
+      git("-C", d, "rm", "-q", E);
+      rows.push(["a tracked .claude/ensemble.json deleted, its model-guard deny gone → blocks", says(d, "hooks.model-guard")]);
+    }
+    // The gate and the check cannot switch themselves off unseen.
+    rows.push(["hooks.dod-gate off, new in the change: the gate is off, the switch finding still blocks", says(repo({}, { [E]: { hooks: { "dod-gate": "off" } } }), "hooks.dod-gate")]);
+    rows.push(["ENSEMBLE_DOD_GATE=off in the env, which .claude/settings.json sets in the change → blocks", says(repo({}, { [S]: { env: { ENSEMBLE_DOD_GATE: "off" } } }), "env.ENSEMBLE_DOD_GATE", { ENSEMBLE_DOD_GATE: "off" })]);
+    rows.push(["ENSEMBLE_DOD_TEST_WEAKEN=off in the env, which .claude/settings.json sets in the change → blocks", says(repo({}, { [S]: { env: { ENSEMBLE_DOD_TEST_WEAKEN: "off" } } }), "env.ENSEMBLE_DOD_TEST_WEAKEN", { ENSEMBLE_DOD_TEST_WEAKEN: "off" })]);
+    rows.push(["ENSEMBLE_PROFILE=off in the env, which .claude/settings.json sets in the change → blocks", says(repo({}, { [S]: { env: { ENSEMBLE_PROFILE: "off" } } }), "env.ENSEMBLE_PROFILE", { ENSEMBLE_PROFILE: "off" })]);
+    rows.push(["CLAUDE_PLUGIN_OPTION_PROFILE=off in the env, which .claude/settings.json sets in the change → blocks", says(repo({}, { [S]: { env: { CLAUDE_PLUGIN_OPTION_PROFILE: "off" } } }), "env.CLAUDE_PLUGIN_OPTION_PROFILE", { CLAUDE_PLUGIN_OPTION_PROFILE: "off" })]);
+    {
+      // With the gate off by a project file only the switch comparison runs: a new skip in the same turn is not scanned.
+      const d = repo({ "tests/a.test.js": 'it("a", () => {});\n' }, { [E]: { hooks: { "dod-gate": "off" } }, "tests/a.test.js": 'it("a", () => {});\nit.skip("b", () => {});\n' });
+      const o = outOf(stopTurn(d));
+      rows.push(["the gate off by a new project file and a new skip: only the switch finding", o.includes("weakens the switch `hooks.dod-gate`") && !o.includes(" adds ")]);
+    }
+    {
+      // A switch committed in the turn: the modes recorded at the prompt still see it.
+      const d = repo({});
+      write(d, { [E]: { hooks: { "dod-gate": "off" } } });
+      git("-C", d, "add", E);
+      git("-C", d, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "off");
+      rows.push(["hooks.dod-gate off, committed inside the turn → blocks", says(d, "hooks.dod-gate")]);
+    }
+    {
+      // The file is read as the hooks read it, whatever git sees: through a link, and with an index flag set.
+      const linked = repo({ "cfg/x.json": {} }, {}, (d) => { mkdirSync(join(d, ".claude"), { recursive: true }); symlinkSync(join("..", "cfg", "x.json"), join(d, E)); });
+      write(linked, { "cfg/x.json": { hooks: { "dod-gate": "off" } } });
+      rows.push([".claude/ensemble.json a link to a tracked file that the turn edits → blocks", says(linked, "hooks.dod-gate")]);
+      const dirLinked = repo({ "tools/cfg/ensemble.json": {}, "tools/cfg/commands.json": {} }, {}, (d) => { renameSync(join(d, ".claude"), join(d, "claude-aside")); symlinkSync(join("tools", "cfg"), join(d, ".claude")); });
+      write(dirLinked, { "tools/cfg/ensemble.json": { hooks: { "memory-capture": "off" } } });
+      rows.push([".claude itself a link to a tracked folder whose file the turn edits → blocks", says(dirLinked, "hooks.memory-capture")]);
+      const flagged = repo({ [E]: {} });
+      git("-C", flagged, "update-index", "--skip-worktree", E);
+      write(flagged, { [E]: { hooks: { "memory-capture": "off" } } });
+      rows.push(["a tracked .claude/ensemble.json with --skip-worktree, then edited → blocks", says(flagged, "hooks.memory-capture")]);
+      // On a file system that ignores case (APFS, NTFS by default) the hooks read a case variant as the file.
+      const probe = fresh("case-probe");
+      writeFileSync(join(probe, "a"), "");
+      if (existsSync(join(probe, "A"))) rows.push(["a new .claude/Ensemble.json on a case-insensitive file system → blocks", says(repo({}, { ".claude/Ensemble.json": { hooks: { "dod-gate": "off" } } }), "hooks.dod-gate")]);
+    }
+    {
+      // The aliases of command-check: a move to the new name with the same effect is none.
+      rows.push(["hooks.code-review-reminder on → hooks.command-check all → silent", silent(repo({ [E]: { hooks: { "code-review-reminder": "on" } } }, { [E]: { hooks: { "command-check": "all" } } }))]);
+      rows.push(["env ENSEMBLE_TOOL_CONTRACT=off → ENSEMBLE_COMMAND_CHECK=off → silent", silent(repo({ [S]: { env: { ENSEMBLE_TOOL_CONTRACT: "off" } } }, { [S]: { env: { ENSEMBLE_COMMAND_CHECK: "off" } } }))]);
+      rows.push(["env ENSEMBLE_CODE_REVIEW_REMINDER=on → ENSEMBLE_COMMAND_CHECK=all → silent", silent(repo({ [S]: { env: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" } } }, { [S]: { env: { ENSEMBLE_COMMAND_CHECK: "all" } } }))]);
+    }
+    {
+      // A settings file the check cannot read any more is a finding that names the file only.
+      const cannot = (d) => { const o = outOf(stopTurn(d)); return o.includes('"decision":"block"') && o.includes(".claude/settings.json can no longer be read"); };
+      rows.push(["a .claude/settings.json over 1 MiB → blocks", cannot(repo({ [S]: {} }, { [S]: JSON.stringify({ env: { ENSEMBLE_DOD_GATE: "off" }, pad: "x".repeat(1100 * 1024) }) }))]);
+      rows.push(["a .claude/settings.json with a trailing comma → blocks", cannot(repo({ [S]: {} }, { [S]: '{ "env": { "ENSEMBLE_SECRET_GUARD": "off", } }' }))]);
+    }
+    // The user's own switches keep their power: no finding, no block.
+    rows.push(["ENSEMBLE_DOD_GATE=off in the env, no project file sets it → silent", silent(repo({}, { [E]: { hooks: { "memory-capture": "off" } } }), { ENSEMBLE_DOD_GATE: "off" })]);
+    rows.push(["ENSEMBLE_DOD_TEST_WEAKEN=off in the env, a new profile off in the project file → silent", silent(repo({}, { [E]: { profile: "off" } }), { ENSEMBLE_DOD_TEST_WEAKEN: "off" })]);
+    rows.push(["ENSEMBLE_DOD_TEST_WEAKEN=off in the env, a new hooks.dod-gate off in the project file → silent", silent(repo({}, { [E]: { hooks: { "dod-gate": "off" } } }), { ENSEMBLE_DOD_TEST_WEAKEN: "off" })]);
+    {
+      const home = fresh("switchhome");
+      mkdirSync(join(home, ".claude"));
+      writeFileSync(join(home, ".claude", "ensemble.json"), JSON.stringify({ hooks: { "dod-gate": "off" } }));
+      rows.push(["dod-gate off in ~/.claude/ensemble.json, a project switch weakened → silent", silent(repo({}, { [S]: { env: { ENSEMBLE_SECRET_GUARD: "off" } } }), { HOME: home })]);
+      const offHome = fresh("switchhome");
+      mkdirSync(join(offHome, ".claude"));
+      writeFileSync(join(offHome, ".claude", "ensemble.json"), JSON.stringify({ profile: "off" }));
+      rows.push(["profile off in ~/.claude/ensemble.json, a new hooks.dod-gate off in the project file → silent", silent(repo({}, { [E]: { hooks: { "dod-gate": "off" } } }), { HOME: offHome })]);
+    }
+    // Passes.
+    rows.push(["a check turned on (hooks.memory-lint on, model-guard deny) → silent", silent(repo({ [E]: {} }, { [E]: { hooks: { "memory-lint": "on", "model-guard": "deny" } } }))]);
+    rows.push(["env.ENSEMBLE_COMMAND_CHECK on → all in .claude/settings.json → silent", silent(repo({ [S]: { env: { ENSEMBLE_COMMAND_CHECK: "on" } } }, { [S]: { env: { ENSEMBLE_COMMAND_CHECK: "all" } } }))]);
+    rows.push(["hooks.dod-gate on → quiet (it keeps the gate) → silent", silent(repo({ [E]: { hooks: { "dod-gate": "on" } } }, { [E]: { hooks: { "dod-gate": "quiet" } } }))]);
+    rows.push(["off → 0 (the same mode, another spelling) → silent", silent(repo({ [S]: { env: { ENSEMBLE_SECRET_GUARD: "off" } } }, { [S]: { env: { ENSEMBLE_SECRET_GUARD: "0" } } }))]);
+    rows.push(["unrelated keys (permissions, other env, tracker, another plugin) → silent", silent(repo({ [S]: { env: {} }, [E]: {} }, { [S]: { permissions: { deny: ["Read(x)"] }, env: { OTHER: "off" }, enabledPlugins: { "other@x": false } }, [E]: { tracker: "x", version: 1 } }))]);
+    rows.push(["an unchanged file that switches things off → silent", silent(repo({ [E]: { profile: "full", hooks: { "dod-gate": "off", "memory-capture": "off" } }, [S]: { disableAllHooks: false, env: { ENSEMBLE_SECRET_GUARD: "off" } } }))]);
+    {
+      // An ignored .claude/settings.local.json is read as the hooks read it.
+      const d = repo({ ".gitignore": ".claude/settings.local.json\n" }, { [SL]: { env: { ENSEMBLE_DOD_TEST_WEAKEN: "off" } } });
+      rows.push(["an ignored .claude/settings.local.json is seen → blocks, with the variable live too", says(d, "env.ENSEMBLE_DOD_TEST_WEAKEN") && says(d, "env.ENSEMBLE_DOD_TEST_WEAKEN", { ENSEMBLE_DOD_TEST_WEAKEN: "off" })]);
+      rows.push(["no record from a prompt (no session id): HEAD's version, and an ignored file is not seen there → silent", stop(d).status === 0 && outOf(stop(d)) === ""]);
+    }
+    {
+      // A settings file that cannot be read at the prompt and is left so: no finding.
+      rows.push(["a .claude/settings.json with a trailing comma at the prompt, unchanged → silent", silent(repo({ [S]: '{ "env": { "ENSEMBLE_SECRET_GUARD": "off", } }' }))]);
+      rows.push(["a .claude/settings.json over 1 MiB at the prompt, unchanged → silent", silent(repo({ [S]: JSON.stringify({ pad: "x".repeat(1100 * 1024) }) }))]);
+    }
+    {
+      // No usable record: the files git names as changed or untracked are compared with HEAD's version.
+      const records = (d) => readdirSync(turns.get(d)[0].TMPDIR).filter((f) => f.startsWith("ensemble-dod-base-")).map((f) => join(turns.get(d)[0].TMPDIR, f));
+      const off = { [E]: { hooks: { "dod-gate": "off" } } };
+      const emptied = repo({}, off);
+      for (const f of records(emptied)) writeFileSync(f, "");
+      rows.push(["the record emptied inside the turn, a new switch off → blocks", says(emptied, "hooks.dod-gate")]);
+      const cut = repo({}, off);
+      for (const f of records(cut)) writeFileSync(f, readFileSync(f, "utf8").split("\n")[0]);
+      rows.push(["the record cut to its first line (an older release's record), a new switch off → blocks", says(cut, "hooks.dod-gate")]);
+      const moved = repo({}, off);
+      for (const f of records(moved)) renameSync(f, `${f}-aside`);
+      rows.push(["the record moved away inside the turn, a new switch off → blocks", says(moved, "hooks.dod-gate")]);
+      const noPrompt = repo({}, off);
+      rows.push(["a stop with no prompt before it, a new switch off → blocks", outOf(stop(noPrompt, turns.get(noPrompt)[0], { session_id: "never-prompted" })).includes("weakens the switch `hooks.dod-gate`")]);
+      const unborn = project({ ".claude/commands.json": {} });
+      git("init", "-q", unborn);
+      turns.set(unborn, [{ TMPDIR: fresh("switch-tmp") }, { session_id: "switch-unborn" }]);
+      prompt(unborn);
+      write(unborn, off);
+      rows.push(["a repo with no commit yet, a new switch off → blocks", says(unborn, "hooks.dod-gate")]);
+      const kept = repo({ [E]: { hooks: { "memory-capture": "off" } }, [S]: '{ "env": { } , }' });
+      rows.push(["no record, committed switches off and an unreadable settings file left as they are → silent", stop(kept, turns.get(kept)[0]).status === 0 && outOf(stop(kept, turns.get(kept)[0])) === ""]);
+    }
+    {
+      // A file that does not parse: the hook never crashes and never prints it.
+      const bad = '{ "env": { "API_TOKEN": "zz-secret-value-zz", "ENSEMBLE_DOD_GATE": "off" ';
+      const r = stopTurn(repo({ [S]: { env: {} } }, { [S]: bad }));
+      rows.push(["a .claude/settings.json that does not parse: exit 0, nothing of it printed", r.status === 0 && !`${r.stdout}${r.stderr}`.includes("zz-secret")]);
+      const r2 = stopTurn(repo({ [S]: bad }, { [S]: { env: { ENSEMBLE_DOD_GATE: "zz-secret-value-zz" } } }));
+      rows.push(["a base version that does not parse, and a value that is no mode: exit 0, nothing printed", r2.status === 0 && !`${r2.stdout}${r2.stderr}`.includes("zz-secret")]);
+      const r3 = stopTurn(repo({}, { [S]: { env: { ENSEMBLE_DOD_TEST_WEAKEN: "FaLsE" } } }));
+      rows.push(["the finding names the file and the key, not the value", outOf(r3).includes(".claude/settings.json weakens the switch `env.ENSEMBLE_DOD_TEST_WEAKEN`") && !outOf(r3).includes("FaLsE")]);
+      const d4 = repo({ [S]: { env: { API_TOKEN: "zz-secret-value-zz", ENSEMBLE_SECRET_GUARD: "on" } } });
+      const record = readdirSync(turns.get(d4)[0].TMPDIR).filter((f) => f.startsWith("ensemble-dod-base-")).map((f) => readFileSync(join(turns.get(d4)[0].TMPDIR, f), "utf8")).join("");
+      rows.push(["the turn's record holds modes only, no other value of the file", record.includes('"env.ENSEMBLE_SECRET_GUARD":"on"') && !record.includes("zz-secret")]);
+    }
+    {
+      // An acknowledged finding passes; a later, weaker change of the same key blocks again, measured from the next prompt.
+      const d = repo({ [E]: { hooks: { "model-guard": "deny" } } }, { [E]: { hooks: { "model-guard": "warn" } } });
+      const m = /ensemble\.weakenAck "([0-9a-f]{8})"/.exec(JSON.parse(outOf(stopTurn(d)) || "{}").reason ?? "");
+      if (m) git("-C", d, "config", "--local", "--add", "ensemble.weakenAck", m[1]);
+      rows.push(["an acknowledged finding → silent", Boolean(m) && silent(d)]);
+      prompt(d);
+      write(d, { [E]: { hooks: { "model-guard": "off" } } });
+      rows.push(["the same key weakened further after the acknowledgement → blocks", says(d, "hooks.model-guard")]);
+    }
+    for (const [label, good] of rows) good ? ok(`dod-gate.mjs switch weakening: ${label}`) : fail(`dod-gate.mjs switch weakening: ${label}`);
+  }
+
+  // dod-gate's test-weaken check reads the added lines of `git diff HEAD` and of untracked test files for a new skip or
+  // focus in a test file, a new lint or type suppression in any file but .md, an assertion removed or changed in a test
+  // file and not added back, and a `checks` entry removed or changed against HEAD. On by default in the light profile.
   {
     const SW = "ENSEMBLE_DOD_TEST_WEAKEN";
     // head: the committed files; work: the files written after the commit; after: one more step on the repo.
@@ -2449,7 +2806,26 @@ if (!projectMode) {
     const jbase = "class FooTest {\n  void t() {\n    assertEquals(2, add(1, 1));\n  }\n}\n";
     const T = "tests/a.test.js";
     const base = 'it("adds", () => {\n  expect(add(1, 1)).toBe(2);\n  assert.equal(add(0, 1), 1);\n});\n';
+    // Go, Rust and C# test files: _test.go (the _test. rule), a file under tests/, and *Tests.cs or *Test.cs.
+    const GO = "add_test.go";
+    const gobase = "package add\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 1) != 2 {\n\t\tt.Fatal(\"add\")\n\t}\n}\n";
+    const RS = "tests/add.rs";
+    const rsbase = "#[test]\nfn adds() {\n    assert_eq!(add(1, 1), 2);\n}\n";
+    const CS = "AddTests.cs";
+    const CS1 = "AddTest.cs";
+    const csbase = "public class AddTests {\n  [Fact]\n  public void Adds() {\n    Assert.Equal(2, Add(1, 1));\n  }\n}\n";
+    // Go (testing and testify) and Swift (XCTest and Swift Testing) assertion lines: a test file with the line, and
+    // the same file without it.
+    const goWith = (s) => `package add\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 1) != 2 {\n\t\t${s}\n\t}\n}\n`;
+    const SWT = "Tests/AppTests/AddTests.swift";
+    const swWith = (s) => `import XCTest\n\nfinal class AddTests: XCTestCase {\n    func testAdd() throws {\n        ${s}\n    }\n}\n`;
+    const goAsserts = ['t.Error("add")', 't.Errorf("add %d", 1)', 't.Fatal("add")', 't.Fatalf("add %d", 1)', "t.Fail()", "t.FailNow()", "require.Equal(t, 2, Add(1, 1))"];
+    const swAsserts = ["XCTAssertEqual(add(1, 1), 2)", "XCTAssert(add(1, 1) == 2)", 'XCTFail("add")', "let v = try #require(add(1, 1))", "#expect(add(1, 1) == 2)"];
     const red = [
+      ...goAsserts.map((s) => [`a deleted ${s} line (Go)`, { [GO]: goWith(s) }, { [GO]: goWith(s).replace(`\t\t${s}\n`, "") }]),
+      ...swAsserts.map((s) => [`a deleted ${s} line (Swift)`, { [SWT]: swWith(s) }, { [SWT]: swWith(s).replace(`        ${s}\n`, "") }]),
+      ["an edited t.Errorf( message (a changed assertion)", { [GO]: goWith('t.Errorf("add %d", 1)') }, { [GO]: goWith('t.Errorf("sum %d", 1)') }],
+      ["a deleted Go test file whose checks are t.Errorf(", { [GO]: goWith('t.Errorf("add")') }, {}, (d) => git("-C", d, "rm", "-q", GO)],
       ["a new it.skip( in a test file", { [T]: base }, { [T]: `${base}it.skip("later", () => {});\n` }],
       ["a new describe.only( in a test file", { [T]: base }, { [T]: `describe.only("x", () => {});\n${base}` }],
       ["a new xit( in a test file", { [T]: base }, { [T]: `${base}xit("later", () => {});\n` }],
@@ -2478,6 +2854,25 @@ if (!projectMode) {
       ["a new test.skipIf( in a test file", { [T]: base }, { [T]: `${base}test.skipIf(ci)("later", () => {});\n` }],
       ["a new node:test t.skip( in a test file", { [T]: base }, { [T]: `${base}test("later", (t) => { t.skip("flaky"); });\n` }],
       ["a new @ts-nocheck anywhere", { "src/a.ts": "const a: number = 1;\n" }, { "src/a.ts": "// @ts-nocheck\nconst a: number = 1;\n" }],
+      ["a new t.Skip( in a Go test file (_test.go)", { [GO]: gobase }, { [GO]: gobase.replace("{\n", '{\n\tt.Skip("flaky")\n') }],
+      ["a new t.Skipf( in a Go test file", { [GO]: gobase }, { [GO]: gobase.replace("{\n", '{\n\tt.Skipf("flaky %d", 1)\n') }],
+      ["a new t.SkipNow() in a Go test file", { [GO]: gobase }, { [GO]: gobase.replace("{\n", "{\n\tt.SkipNow()\n") }],
+      ["a new #[ignore] in a Rust test file", { [RS]: rsbase }, { [RS]: `#[ignore]\n${rsbase}` }],
+      ["a new #[ignore = \"reason\"] in a Rust test file", { [RS]: rsbase }, { [RS]: `#[ignore = "slow"]\n${rsbase}` }],
+      ["a new [Ignore] in a C# test file (*Tests.cs)", { [CS]: csbase }, { [CS]: csbase.replace("  [Fact]", "  [Ignore]\n  [Fact]") }],
+      ["a new NUnit [Ignore(\"reason\")] in a C# test file (*Test.cs)", { [CS1]: csbase }, { [CS1]: csbase.replace("  [Fact]", '  [Ignore("slow")]\n  [Fact]') }],
+      ["a new [Fact(Skip = in a C# test file", { [CS]: csbase }, { [CS]: csbase.replace("[Fact]", '[Fact(Skip = "slow")]') }],
+      ["a new [Theory(Skip= in a C# test file", { [CS]: csbase }, { [CS]: csbase.replace("[Fact]", '[Theory(Skip="slow")]') }],
+      ["a deleted Assert. line in a C# test file", { [CS]: csbase }, { [CS]: csbase.replace("    Assert.Equal(2, Add(1, 1));\n", "") }],
+      // A test file moved out of the test paths, or renamed with a suffix the runner skips.
+      ["a staged move of a test file out of the test paths (tests/a.test.js to a.js)", { [T]: base }, {}, (d) => git("-C", d, "mv", T, "a.js")],
+      ["a staged move of a test file to old/a.test.js.bak", { [T]: base }, {}, (d) => { mkdirSync(join(d, "old")); git("-C", d, "mv", T, "old/a.test.js.bak"); }],
+      ["a staged rename of a test file to a.test.js.disabled", { [T]: base }, {}, (d) => git("-C", d, "mv", T, "tests/a.test.js.disabled")],
+      ["a staged move of a test file out of the test paths, with an edit", { [T]: base }, {}, (d) => { git("-C", d, "mv", T, "a.js"); writeFileSync(join(d, "a.js"), `${base}// moved\n`); }],
+      ["an unstaged mv of a test file out of the test paths (its assertions count as deleted)", { [T]: base }, {}, (d) => renameSync(join(d, T), join(d, "a.js"))],
+      // A name with a space: git ends its --- and +++ lines with a tab.
+      ["a deleted Assert. line in a C# test file whose name holds a space (Unit AddTests.cs)", { "Unit AddTests.cs": csbase }, { "Unit AddTests.cs": csbase.replace("    Assert.Equal(2, Add(1, 1));\n", "") }],
+      ["a staged move of a test file whose name holds a space out of the test paths (tests/my a.test.js to my a.js)", { "tests/my a.test.js": base }, {}, (d) => git("-C", d, "mv", "tests/my a.test.js", "my a.js")],
     ];
     const silent = [
       ["a new process.exit( in a test file", { [T]: base }, { [T]: `${base}process.exit(1);\n` }],
@@ -2488,10 +2883,21 @@ if (!projectMode) {
       ["an expect line moved to another test file", { [T]: base, "tests/b.test.js": "// b\n" }, { [T]: base.replace("  expect(add(1, 1)).toBe(2);\n", ""), "tests/b.test.js": "// b\n  expect(add(1, 1)).toBe(2);\n" }],
       ["a staged rename of a test file", { [T]: base }, {}, (d) => git("-C", d, "mv", T, "tests/b.test.js")],
       ["a plain unstaged mv of a test file", { [T]: base }, {}, (d) => renameSync(join(d, T), join(d, "tests/b.test.js"))],
+      ["a staged move between test folders (tests/unit/)", { [T]: base }, {}, (d) => { mkdirSync(join(d, "tests", "unit")); git("-C", d, "mv", T, "tests/unit/a.test.js"); }],
+      ["a staged rename a.test.js to a.spec.js", { [T]: base }, {}, (d) => git("-C", d, "mv", T, "tests/a.spec.js")],
+      ["a staged rename a.test.js to a.test.ts (an extension change)", { [T]: base }, {}, (d) => git("-C", d, "mv", T, "tests/a.test.ts")],
+      ["a staged rename a.test.js to a.test.jsx (an extension change)", { [T]: base }, {}, (d) => git("-C", d, "mv", T, "tests/a.test.jsx")],
+      ["a staged rename of a file that is no test file", { "src/a.js": "const a = 1;\n" }, {}, (d) => git("-C", d, "mv", "src/a.js", "src/b.js")],
+      ["a t.Fatal( line moved to another Go test file", { [GO]: goWith('t.Fatal("add")'), "b_test.go": "package add\n" }, { [GO]: goWith('t.Fatal("add")').replace('\t\tt.Fatal("add")\n', ""), "b_test.go": 'package add\n\t\tt.Fatal("add")\n' }],
+      ["an XCTAssertEqual( line moved to another Swift test file", { [SWT]: swWith("XCTAssertEqual(add(1, 1), 2)"), "Tests/AppTests/MoreTests.swift": "import XCTest\n" }, { [SWT]: swWith("XCTAssertEqual(add(1, 1), 2)").replace("        XCTAssertEqual(add(1, 1), 2)\n", ""), "Tests/AppTests/MoreTests.swift": "import XCTest\n        XCTAssertEqual(add(1, 1), 2)\n" }],
+      ["a deleted JavaScript require( line in a test file", { [T]: `const add = require("../add");\n${base}` }, { [T]: base }],
+      ["a deleted JavaScript require.resolve( line in a test file", { [T]: `const p = require.resolve("../add");\n${base}` }, { [T]: base }],
+      ["a deleted XCTAssertEqual( line in a Swift file that is no test file", { "Sources/App/Check.swift": swWith("XCTAssertEqual(add(1, 1), 2)") }, { "Sources/App/Check.swift": swWith("XCTAssertEqual(add(1, 1), 2)").replace("        XCTAssertEqual(add(1, 1), 2)\n", "") }],
       ["a test moved into a new untracked test file", { [T]: base }, { [T]: base.replace("  expect(add(1, 1)).toBe(2);\n", ""), "tests/c.test.js": 'it("adds", () => {\n  expect(add(1, 1)).toBe(2);\n});\n' }],
       ["a re-indented old it.skip( line", { [T]: `it.skip("old", () => {});\n${base}` }, { [T]: `  it.skip("old", () => {});\n${base}` }],
       ["a deleted line holding only `expected`", { [T]: `const expected = 2;\n${base}` }, { [T]: base }],
       ["an eslint-disable in a README", { "README.md": "# a\n" }, { "README.md": "# a\n\nUse `/* eslint-disable */` sparingly.\n" }],
+      ["an eslint-disable in a .md file whose name holds a space (docs/My Notes.md)", { "docs/My Notes.md": "# a\n" }, { "docs/My Notes.md": "# a\n\nUse `/* eslint-disable */` sparingly.\n" }],
       ["a new it.skip( outside a test file", { "src/a.js": "const a = 1;\n" }, { "src/a.js": 'const a = 1;\nconst s = "it.skip(";\n' }],
       ["a checks entry added", { ".claude/commands.json": { checks: { ok: ["node", "-e", "0"] } } }, { ".claude/commands.json": { checks: { ok: ["node", "-e", "0"], more: ["node", "-e", "0"] } } }],
       ["a new model.fit(X, y) in a test file", { "tests/test_model.py": "def test_a():\n    pass\n" }, { "tests/test_model.py": "def test_a():\n    model.fit(X, y)\n" }],
@@ -2508,21 +2914,33 @@ if (!projectMode) {
         for (let n = 10; n < 27; n++) writeFileSync(join(d, "tests", `a${n}.test.js`), `${"// filler line of a large fixture\n".repeat(29411)}`.slice(0, 1000000));
         writeFileSync(join(d, "tests", "zz.test.js"), 'it.only("last", () => {});\n');
       }],
+      ["a new t.Skip( in a Go file that is no test file", { "add.go": "package add\n" }, { "add.go": 'package add\n\nfunc skip(t T) { t.Skip("x") }\n' }],
+      ["a new t.Skipped() check in a Go test file (no skip)", { [GO]: gobase }, { [GO]: gobase.replace("{\n", "{\n\tif t.Skipped() {\n\t\treturn\n\t}\n") }],
+      ["a new #[ignore] on a Rust unit test inside src/ (no test file)", { "src/lib.rs": rsbase }, { "src/lib.rs": `#[ignore]\n${rsbase}` }],
+      ["a new [Ignore] in a C# file that is no test file", { "Add.cs": csbase }, { "Add.cs": csbase.replace("  [Fact]", "  [Ignore]\n  [Fact]") }],
+      ["a new [Fact(DisplayName = in a C# test file (no skip)", { [CS]: csbase }, { [CS]: csbase.replace("[Fact]", '[Fact(DisplayName = "adds")]') }],
+      ["a new [Fact] test in a C# test file", { [CS]: csbase }, { [CS]: csbase.replace("  }\n}\n", "  }\n  [Fact]\n  public void AddsZero() {\n    Assert.Equal(1, Add(1, 0));\n  }\n}\n") }],
+      ["a deleted Assert. line in a C# file that is no test file", { "Add.cs": csbase }, { "Add.cs": csbase.replace("    Assert.Equal(2, Add(1, 1));\n", "") }],
+      ["a new //nolint in a Go test file (suppression markers wait)", { [GO]: gobase }, { [GO]: gobase.replace("{\n", "{ //nolint:gocritic\n") }],
+      ["a new #[allow(dead_code)] in a Rust test file (suppression markers wait)", { [RS]: rsbase }, { [RS]: `#[allow(dead_code)]\n${rsbase}` }],
+      ["a new #pragma warning disable in a C# test file (suppression markers wait)", { [CS]: csbase }, { [CS]: `#pragma warning disable CS0618\n${csbase}` }],
+      ["a new untracked test file with no skip", { [T]: base }, { "tests/new.test.js": 'it("new", () => {\n  expect(add(2, 2)).toBe(4);\n});\n' }],
+      ["a re-indented expect line", { [T]: base }, { [T]: base.replace("  expect(", "    expect(") }],
     ];
     for (const [label, head, work, after] of red) flagged(weakenRepo(head, work, after)) ? ok(`dod-gate.mjs test-weaken: ${label} → blocks`) : fail(`dod-gate.mjs test-weaken: ${label} → no block`);
     for (const [label, head, work, after] of silent) !flagged(weakenRepo(head, work, after)) ? ok(`dod-gate.mjs test-weaken: ${label} → silent`) : fail(`dod-gate.mjs test-weaken: ${label} → blocked`);
-    // The block says an assertion was removed or changed, and that it comes back at each turn end until the change is
-    // committed or undone.
+    // The block says an assertion was removed or changed, asks the agent to tell the user why the change is right, and
+    // says it blocks again at each turn end, committed or not, until it is acknowledged.
     const said = outOf(stop(weakenRepo({ [T]: base }, { [T]: base.replace("toBe(2)", "toBe(3)") }), { [SW]: "on" }));
-    if (said.includes("removes or changes") && said.includes("until the change is committed or undone")) ok("dod-gate.mjs test-weaken: the block says removes or changes, and when it stops repeating");
+    if (said.includes("removes or changes") && said.includes("tell the user why it is right") && said.includes("Until then it blocks again at each turn end, committed or not.")) ok("dod-gate.mjs test-weaken: the block says removes or changes, asks for the reason, and says when it stops repeating");
     else fail(`dod-gate.mjs test-weaken: the block text: ${said.slice(0, 300) || "(silent)"}`);
     const skipped = weakenRepo({ [T]: base }, { [T]: `${base}it.skip("later", () => {});\n` });
-    if (!flagged(skipped, {})) ok("dod-gate.mjs test-weaken: off by default");
-    else fail("dod-gate.mjs test-weaken: blocked with the switch unset");
+    if (flagged(skipped, {}) && !flagged(skipped, { ENSEMBLE_PROFILE: "off" })) ok("dod-gate.mjs test-weaken: on by default, off in the off profile");
+    else fail("dod-gate.mjs test-weaken: the default by profile");
     // The switch enters the green stamp's state: a tree stamped green with it off is checked once it is on.
     const stamped = weakenRepo({ ".claude/commands.json": { checks: { ok: ["node", "-e", "0"] } }, [T]: base }, { [T]: `${base}it.skip("later", () => {});\n` });
     const tmp = fresh("dod-weaken-tmp");
-    const greenFirst = outOf(stop(stamped, { TMPDIR: tmp })).includes("ok green");
+    const greenFirst = outOf(stop(stamped, { TMPDIR: tmp, [SW]: "off" })).includes("ok green");
     if (greenFirst && flagged(stamped, { TMPDIR: tmp, [SW]: "on" })) ok("dod-gate.mjs test-weaken: turning it on re-checks a tree stamped green");
     else fail(`dod-gate.mjs test-weaken: the green stamp hid the switch (first run green: ${greenFirst})`);
     // A large diff: about 100 000 characters of added test lines and one skip at the end.
@@ -2532,6 +2950,13 @@ if (!projectMode) {
     const ms = Date.now() - t0;
     if (bigHit && ms < 5000) ok(`dod-gate.mjs test-weaken: a diff of about 100 000 characters is read in ${ms} ms`);
     else fail(`dod-gate.mjs test-weaken: a large diff: hit ${bigHit} in ${ms} ms`);
+    // The tracked files that gain a marker are read one at a time for its context: twelve files of about 1 MB of short
+    // lines each still block under a 32 MB heap (all twelve kept at once would not fit).
+    const pad = Array.from({ length: 140000 }, (_, k) => `v${k}`).join("\n");
+    const gen = (pre) => Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`gen/f${i}.js`, `${pre}${pad}`]));
+    const heavy = stop(weakenRepo(gen(""), gen("/* eslint-disable */\n")), { [SW]: "on", NODE_OPTIONS: "--max-old-space-size=32" });
+    if (heavy.status === 0 && outOf(heavy).includes('"decision":"block"')) ok("dod-gate.mjs test-weaken: twelve tracked files of about 1 MB that gain a marker block under a 32 MB heap");
+    else fail(`dod-gate.mjs test-weaken: twelve tracked files of about 1 MB under a 32 MB heap: status ${heavy.status}, ${(heavy.stderr || "").slice(0, 120)}`);
     if (process.platform !== "win32" && started("dod-gate.mjs")) {
       // An untracked symlink to a FIFO is not followed: the gate neither hangs nor reads it.
       const fifo = join(fresh("dod-weaken-fifo"), "pipe");
@@ -2541,8 +2966,8 @@ if (!projectMode) {
       const r = stop(F, { [SW]: "on" });
       if (r.status === 0 && Date.now() - t1 < 5000) ok(`dod-gate.mjs test-weaken: an untracked symlink to a FIFO is skipped (${Date.now() - t1} ms)`);
       else fail(`dod-gate.mjs test-weaken: an untracked symlink to a FIFO: status ${r.status} after ${Date.now() - t1} ms`);
-      // The git calls after the checks share the time budget: with git hanging, both checks on and a 1.5 s budget the
-      // gate still ends in seconds, not after 15 s per call.
+      // The git calls after the checks share the time budget: with git hanging, the check on (here by the old shrink
+      // switch too) and a 1.5 s budget the gate still ends in seconds, not after 15 s per call.
       const bin = fresh("dod-weaken-slow-git");
       const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
       writeFileSync(join(bin, "git"), '#!/bin/sh\ncase "$*" in *rev-parse*) exec "$ZZ_REAL_GIT" "$@";; esac\nexec sleep 30\n', { mode: 0o755 });
@@ -2550,13 +2975,841 @@ if (!projectMode) {
       const t2 = Date.now();
       const slow = stop(S, { [SW]: "on", ENSEMBLE_DOD_TEST_SHRINK: "on", ENSEMBLE_DOD_BUDGET_MS: "1500", PATH: `${bin}:${process.env.PATH}`, ZZ_REAL_GIT: realGit });
       const took = Date.now() - t2;
-      if (slow.status === 0 && took < 8000) ok(`dod-gate.mjs test-weaken: hanging git calls after the checks stay inside the time budget (${took} ms)`);
+      if (slow.status === 0 && took < 8000) ok(`dod-gate.mjs test-weaken: hanging git calls after the checks end in seconds, at least 1 s each, not 15 s (${took} ms)`);
       else fail(`dod-gate.mjs test-weaken: hanging git calls: status ${slow.status} after ${took} ms`);
     }
   }
 
-  // dod-gate with nothing to run (no checks, the test-shrink check off) ends before the work tree's git calls; a check
-  // or the shrink check still reaches git. A git stub first on the PATH counts the calls.
+  // dod-gate's test-weaken base: HEAD recorded at the user's prompt (UserPromptSubmit, per session and worktree) or at a
+  // sub-agent's start (SubagentStart, per agent), and read at the stop when it is an ancestor of HEAD; else HEAD. The
+  // record step is silent. A pull or a merge inside the turn counts (the accepted limit).
+  {
+    const gitc = (d, ...a) => git("-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a);
+    const T = "tests/a.test.js";
+    const body = 'it("adds", () => {\n  expect(add(1, 1)).toBe(2);\n});\n';
+    const skipped = `${body}it.skip("later", () => {});\n`;
+    const repo = (files = {}) => {
+      const d = project({ ".claude/commands.json": {}, [T]: body, ...files });
+      git("init", "-q", d);
+      gitc(d, "add", "-A");
+      gitc(d, "commit", "-q", "-m", "init");
+      return d;
+    };
+    const commit = (d, files) => {
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(d, name), typeof text === "string" ? text : JSON.stringify(text));
+      gitc(d, "add", "-A");
+      gitc(d, "commit", "-q", "-m", "change");
+    };
+    // The hook with a payload of its own; `at` is the payload's cwd (the project stays `d`).
+    const hook = (d, payload, vars, at = d) => run(join(L, "hooks", "dod-gate.mjs"), { cwd: at, ...payload }, { cwd: d, vars: { CLAUDE_PROJECT_DIR: d, ...vars } });
+    const prompt = (d, sid, vars) => hook(d, { hook_event_name: "UserPromptSubmit", session_id: sid }, vars);
+    const blocks = (r) => outOf(r).includes('"decision":"block"');
+    const records = (tmp) => readdirSync(tmp).filter((f) => /^ensemble-dod-base-[0-9a-f]{16}$/.test(f));
+    const rows = [];
+    {
+      const tmp = fresh("dod-base-tmp");
+      const v = { TMPDIR: tmp };
+      const d = repo();
+      const p = prompt(d, "s1", v);
+      rows.push(["the record step at a prompt is silent and exits 0", p.status === 0 && outOf(p) === ""]);
+      rows.push(["it writes one record in the temp folder", records(tmp).length === 1]);
+      commit(d, { [T]: skipped });
+      rows.push(["a weakening committed inside the turn blocks", blocks(hook(d, { hook_event_name: "Stop", session_id: "s1" }, v))]);
+      rows.push(["another session's stop has no record: HEAD, silent", !blocks(hook(d, { hook_event_name: "Stop", session_id: "s2" }, v))]);
+      rows.push(["a stop with no session id: HEAD, silent", !blocks(hook(d, { hook_event_name: "Stop" }, v))]);
+      prompt(d, "s1", v);
+      rows.push(["a prompt in the middle of the turn keeps the turn's base: a weakening committed before it still blocks", blocks(hook(d, { hook_event_name: "Stop", session_id: "s1" }, v)) && records(tmp).length === 1]);
+      rows.push(["a blocking stop keeps the record: the next turn's stop blocks again", (prompt(d, "s1", v), blocks(hook(d, { hook_event_name: "Stop", session_id: "s1" }, v))) && records(tmp).length === 1]);
+    }
+    {
+      // A stop whose test-weaken scan found nothing clears the record: a commit the user makes between turns is not
+      // counted at the next turn end.
+      const tmp = fresh("dod-base-tmp");
+      const v = { TMPDIR: tmp };
+      const d = repo();
+      prompt(d, "s1", v);
+      commit(d, { "b.txt": "b\n" });
+      const first = hook(d, { hook_event_name: "Stop", session_id: "s1" }, v);
+      rows.push(["a passing stop clears the record", !blocks(first) && records(tmp).length === 0]);
+      commit(d, { [T]: skipped });
+      prompt(d, "s1", v);
+      rows.push(["a weakening the user commits between turns is not counted at the next turn end", !blocks(hook(d, { hook_event_name: "Stop", session_id: "s1" }, v))]);
+    }
+    {
+      // A red check blocks; a skip committed in the continuation; the stop_hook_active stop runs no scan and keeps the
+      // record; the next turn's stop sees the skip.
+      const tmp = fresh("dod-base-tmp");
+      const v = { TMPDIR: tmp };
+      const d = repo({ ".claude/commands.json": { checks: { flag: ["node", "-e", "process.exit(require('fs').readFileSync('flag.txt', 'utf8').trim() === 'red' ? 1 : 0)"] } }, "flag.txt": "red\n" });
+      prompt(d, "s1", v);
+      const red = hook(d, { hook_event_name: "Stop", session_id: "s1" }, v);
+      writeFileSync(join(d, "flag.txt"), "green\n");
+      commit(d, { [T]: skipped });
+      const active = hook(d, { hook_event_name: "Stop", session_id: "s1", stop_hook_active: true }, v);
+      prompt(d, "s1", v);
+      const next = hook(d, { hook_event_name: "Stop", session_id: "s1" }, v);
+      rows.push(["a red check blocks, a skip committed after it, the stop_hook_active stop, then the next turn's stop blocks", blocks(red) && !outOf(red).includes("ENSEMBLE_DOD_TEST_WEAKEN") && outOf(active) === "" && blocks(next) && outOf(next).includes("ENSEMBLE_DOD_TEST_WEAKEN")]);
+    }
+    {
+      // A prompt whose HEAD cannot be read writes no record, and the last turn's base, cleared at its passing stop, is
+      // not used instead.
+      const tmp = fresh("dod-base-tmp");
+      const v = { TMPDIR: tmp };
+      const d = repo();
+      const branch = git("-C", d, "symbolic-ref", "HEAD").stdout.trim();
+      prompt(d, "s1", v);
+      hook(d, { hook_event_name: "Stop", session_id: "s1" }, v);
+      commit(d, { [T]: skipped });
+      git("-C", d, "symbolic-ref", "HEAD", "refs/heads/zz-unborn");
+      const p = prompt(d, "s1", v);
+      git("-C", d, "symbolic-ref", "HEAD", branch);
+      rows.push(["a prompt whose HEAD cannot be read leaves no record and no earlier base", p.status === 0 && outOf(p) === "" && records(tmp).length === 0 && !blocks(hook(d, { hook_event_name: "Stop", session_id: "s1" }, v))]);
+    }
+    {
+      // A record that holds no sha (planted, empty or garbled) counts as none: the prompt writes HEAD over it.
+      const got = [];
+      for (const junk of ["", "not a sha\n"]) {
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        prompt(d, "j1", v);
+        const [name] = records(tmp);
+        if (name) writeFileSync(join(tmp, name), junk);
+        prompt(d, "j1", v);
+        commit(d, { [T]: skipped });
+        got.push(Boolean(name) && blocks(hook(d, { hook_event_name: "Stop", session_id: "j1" }, v)));
+      }
+      rows.push(["an empty or garbled record counts as none: the prompt writes HEAD", got.length === 2 && got.every(Boolean)]);
+    }
+    {
+      // Two worktrees of one session keep separate records. The main checkout is two commits ahead of the worktree's
+      // start, so neither the ancestor check nor the amend rule can hide a record shared between them. Both prompt
+      // orders: the first prompt's record would win in one, the last one's in the other.
+      const v = { TMPDIR: fresh("dod-base-tmp") };
+      const d = repo();
+      const start = git("-C", d, "rev-parse", "HEAD").stdout.trim();
+      commit(d, { "b.txt": "1\n" });
+      commit(d, { "b.txt": "2\n" });
+      const W = join(fresh("dod-base-wt"), "w");
+      gitc(d, "worktree", "add", "-q", "-b", "side", W, start);
+      prompt(d, "o1", v);
+      hook(d, { hook_event_name: "UserPromptSubmit", session_id: "o1" }, v, W);
+      hook(d, { hook_event_name: "UserPromptSubmit", session_id: "o2" }, v, W);
+      prompt(d, "o2", v);
+      commit(W, { [T]: skipped });
+      const both = ["o1", "o2"].map((sid) => blocks(hook(d, { hook_event_name: "Stop", session_id: sid }, v, W)));
+      rows.push(["two worktrees of one session keep separate records, whichever prompts first", both.every(Boolean)]);
+    }
+    {
+      // A recorded commit that is no ancestor of HEAD: the same first parent (an amend, `reset --soft` and a new commit)
+      // keeps it as the base; anything else falls back to HEAD, the named limits.
+      const v = { TMPDIR: fresh("dod-base-tmp") };
+      const stopAt = (d, sid) => blocks(hook(d, { hook_event_name: "Stop", session_id: sid }, v));
+      const amend = (d, files) => {
+        for (const [name, text] of Object.entries(files)) writeFileSync(join(d, name), text);
+        gitc(d, "add", "-A");
+        gitc(d, "commit", "-q", "--amend", "--no-edit");
+      };
+      let d = repo();
+      commit(d, { "b.txt": "b\n" });
+      prompt(d, "x1", v);
+      amend(d, { [T]: skipped });
+      rows.push(["an amend of the prompt-time HEAD that adds a skip blocks", stopAt(d, "x1")]);
+      d = repo();
+      commit(d, { "b.txt": "b\n" });
+      prompt(d, "x2", v);
+      gitc(d, "reset", "-q", "--soft", "HEAD~1");
+      commit(d, { [T]: skipped });
+      rows.push(["reset --soft HEAD~1 and a new commit that adds a skip blocks", stopAt(d, "x2")]);
+      d = repo();
+      const main = git("-C", d, "symbolic-ref", "--short", "HEAD").stdout.trim();
+      gitc(d, "checkout", "-q", "-b", "side");
+      commit(d, { "b.txt": "b\n" });
+      gitc(d, "checkout", "-q", main);
+      commit(d, { [T]: skipped });
+      gitc(d, "checkout", "-q", "side");
+      prompt(d, "x3", v);
+      gitc(d, "rebase", "-q", main);
+      rows.push(["a rebase onto another commit falls back to HEAD: the new base's skip is not counted", !stopAt(d, "x3")]);
+      d = repo();
+      prompt(d, "x4", v);
+      amend(d, { [T]: skipped });
+      rows.push(["an amend of a root commit falls back to HEAD (a named limit)", !stopAt(d, "x4")]);
+      d = repo();
+      commit(d, { "b.txt": "1\n" });
+      commit(d, { "b.txt": "2\n" });
+      prompt(d, "x5", v);
+      gitc(d, "reset", "-q", "--soft", "HEAD~2");
+      commit(d, { [T]: skipped });
+      rows.push(["a squash of two commits falls back to HEAD (a named limit)", !stopAt(d, "x5")]);
+      d = repo();
+      commit(d, { "b.txt": "b\n" });
+      prompt(d, "x6", v);
+      amend(d, { [T]: skipped });
+      commit(d, { "c.txt": "c\n" });
+      rows.push(["an amend followed by another commit falls back to HEAD and hides every commit of the turn (a named limit)", !stopAt(d, "x6")]);
+      d = repo();
+      commit(d, { "b.txt": "b\n" });
+      prompt(d, "x7", v);
+      gitc(d, "checkout", "-q", "-b", "other", "HEAD~1");
+      commit(d, { [T]: skipped });
+      rows.push(["a switch to a branch from the base's parent, the base still on its branch, falls back to HEAD: no amend", !stopAt(d, "x7")]);
+      // An amend whose old commit another branch still holds falls back to HEAD too (a named limit).
+      d = repo();
+      commit(d, { "b.txt": "b\n" });
+      gitc(d, "branch", "keep");
+      prompt(d, "x8", v);
+      amend(d, { [T]: skipped });
+      rows.push(["an amend whose old commit another branch still holds falls back to HEAD (a named limit)", !stopAt(d, "x8")]);
+      // A switch from a detached commit that is on no branch to a sibling commit looks like an amend: a named false block.
+      d = repo();
+      commit(d, { "b.txt": "b\n" });
+      const parent = git("-C", d, "rev-parse", "HEAD").stdout.trim();
+      commit(d, { [T]: skipped });
+      const sibling = git("-C", d, "rev-parse", "HEAD").stdout.trim();
+      gitc(d, "checkout", "-q", "--detach", parent);
+      commit(d, { "c.txt": "c\n" });
+      prompt(d, "x9", v);
+      gitc(d, "checkout", "-q", "--detach", sibling);
+      rows.push(["a switch from a detached commit on no branch to a sibling commit counts as an amend: blocks (a named false block)", stopAt(d, "x9")]);
+    }
+    {
+      // An API error ends the turn with StopFailure: the scan runs there too, silently; a clean scan clears the record,
+      // a finding keeps it for the next turn end.
+      const tmp = fresh("dod-base-tmp");
+      const v = { TMPDIR: tmp };
+      const d = repo();
+      prompt(d, "f1", v);
+      commit(d, { "b.txt": "b\n" });
+      const clean = hook(d, { hook_event_name: "StopFailure", session_id: "f1", error: "rate_limit" }, v);
+      rows.push(["a StopFailure with a clean scan is silent and clears the record", clean.status === 0 && outOf(clean) === "" && records(tmp).length === 0]);
+      prompt(d, "f1", v);
+      commit(d, { [T]: skipped });
+      const found = hook(d, { hook_event_name: "StopFailure", session_id: "f1", error: "server_error" }, v);
+      prompt(d, "f1", v);
+      rows.push(["a StopFailure with a finding is silent and keeps the record: the next turn's stop blocks", found.status === 0 && outOf(found) === "" && blocks(hook(d, { hook_event_name: "Stop", session_id: "f1" }, v))]);
+    }
+    {
+      // A StopFailure inside a sub-agent (its payload has an agent id) touches no record: the main turn keeps its base.
+      const tmp = fresh("dod-base-tmp");
+      const v = { TMPDIR: tmp };
+      const d = repo();
+      prompt(d, "f2", v);
+      commit(d, { "b.txt": "b\n" });
+      const sub = hook(d, { hook_event_name: "StopFailure", session_id: "f2", agent_id: "a9", error: "rate_limit" }, v);
+      const kept = records(tmp).length === 1;
+      commit(d, { [T]: skipped });
+      rows.push(["a StopFailure with an agent id is silent and keeps the main session's record: a skip committed after it blocks", sub.status === 0 && outOf(sub) === "" && kept && blocks(hook(d, { hook_event_name: "Stop", session_id: "f2" }, v))]);
+    }
+    {
+      // An API error runs no check: a check that appends to a file leaves it absent there, and writes it at a Stop.
+      const v = { TMPDIR: fresh("dod-base-tmp"), ZZ_DOD_COUNT: join(fresh("dod-base-count"), "runs") };
+      const d = repo({ ".claude/commands.json": { checks: { ok: ["node", "-e", "require('fs').appendFileSync(process.env.ZZ_DOD_COUNT,'x')"] } } });
+      const r = hook(d, { hook_event_name: "StopFailure", session_id: "f3", error: "rate_limit" }, v);
+      const absent = !existsSync(v.ZZ_DOD_COUNT);
+      hook(d, { hook_event_name: "Stop", session_id: "f3" }, v);
+      rows.push(["a StopFailure runs no check: a check that appends to a file leaves it absent", r.status === 0 && outOf(r) === "" && absent && existsSync(v.ZZ_DOD_COUNT)]);
+    }
+    {
+      const tmp = fresh("dod-base-tmp");
+      const d = repo();
+      prompt(d, undefined, { TMPDIR: tmp });
+      const s = hook(d, { hook_event_name: "SubagentStart" }, { TMPDIR: tmp });
+      prompt(d, "s1", { TMPDIR: tmp, ENSEMBLE_DOD_TEST_WEAKEN: "off" });
+      rows.push(["no session id, no agent id, or the check off: no record", records(tmp).length === 0 && s.status === 0 && outOf(s) === ""]);
+    }
+    {
+      const v = { TMPDIR: fresh("dod-base-tmp") };
+      const d = repo({ ".claude/commands.json": { checks: { ok: ["node", "-e", "0"], lint: ["node", "-e", "0"] } } });
+      prompt(d, "c1", v);
+      commit(d, { ".claude/commands.json": { checks: { ok: ["node", "-e", "0"] } } });
+      rows.push(["a checks entry removed and committed inside the turn blocks", blocks(hook(d, { hook_event_name: "Stop", session_id: "c1" }, v))]);
+    }
+    {
+      // A fast-forward pull and a merge inside the turn bring other people's commits into the diff: the accepted limit.
+      const v = { TMPDIR: fresh("dod-base-tmp") };
+      const O = repo();
+      const C = join(fresh("dod-base-clone"), "c");
+      git("clone", "-q", O, C);
+      prompt(C, "p1", v);
+      commit(O, { [T]: skipped });
+      gitc(C, "pull", "-q", "--ff-only");
+      rows.push(["a commit that arrives by a fast-forward git pull inside the turn counts", blocks(hook(C, { hook_event_name: "Stop", session_id: "p1" }, v))]);
+      const M = repo();
+      gitc(M, "checkout", "-q", "-b", "side");
+      commit(M, { [T]: skipped });
+      gitc(M, "checkout", "-q", "-");
+      commit(M, { "b.txt": "b\n" });
+      prompt(M, "m1", v);
+      gitc(M, "merge", "-q", "--no-edit", "side");
+      rows.push(["a merge inside the turn counts", blocks(hook(M, { hook_event_name: "Stop", session_id: "m1" }, v))]);
+    }
+    {
+      // A sub-agent's base is HEAD at its start; a worktree whose HEAD neither descends from it nor shares its first
+      // parent falls back to HEAD.
+      const v = { TMPDIR: fresh("dod-base-tmp") };
+      const d = repo();
+      gitc(d, "checkout", "-q", "-b", "side");
+      commit(d, { [T]: skipped });
+      gitc(d, "checkout", "-q", "-");
+      const W = join(fresh("dod-base-wt"), "w");
+      gitc(d, "worktree", "add", "-q", W, "side");
+      commit(d, { "b.txt": "b\n" });
+      commit(d, { "b.txt": "bb\n" });
+      const s = hook(d, { hook_event_name: "SubagentStart", agent_id: "a1" }, v);
+      rows.push(["the record step at a sub-agent's start is silent and exits 0", s.status === 0 && outOf(s) === ""]);
+      rows.push(["a sub-agent's stop in a worktree whose HEAD neither descends from the base nor shares its first parent falls back to HEAD", !blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "a1" }, v, W))]);
+      rows.push(["the main session's stop in another worktree than its prompt's: HEAD, silent", (prompt(d, "w1", v), !blocks(hook(d, { hook_event_name: "Stop", session_id: "w1" }, v, W)))]);
+      hook(d, { hook_event_name: "SubagentStart", agent_id: "a2" }, v);
+      commit(d, { "tests/c.test.js": 'it.only("c", () => {});\n' });
+      rows.push(["a weakening a sub-agent committed after its start blocks its stop", blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "a2" }, v))]);
+      rows.push(["another agent's stop has no record: HEAD, silent", !blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "a3" }, v))]);
+      rows.push(["an agent's blocking stop keeps its record: its next stop blocks again", blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "a2" }, v))]);
+    }
+    {
+      // The same rule for an agent's record: a passing stop clears it.
+      const tmp = fresh("dod-base-tmp");
+      const d = repo();
+      hook(d, { hook_event_name: "SubagentStart", agent_id: "c1" }, { TMPDIR: tmp });
+      const had = records(tmp).length;
+      const s = hook(d, { hook_event_name: "SubagentStop", agent_id: "c1" }, { TMPDIR: tmp });
+      rows.push(["an agent's passing stop clears its record", had === 1 && !blocks(s) && records(tmp).length === 0]);
+    }
+    if (process.platform !== "win32") {
+      // The record is written as the green stamp is: a symlink planted at its name is replaced, never written through.
+      const tmp = fresh("dod-base-tmp");
+      const d = repo();
+      prompt(d, "l1", { TMPDIR: tmp });
+      const [name] = records(tmp);
+      const victim = join(fresh("dod-base-victim"), "keep");
+      writeFileSync(victim, "keep\n");
+      if (name) {
+        renameSync(join(tmp, name), join(tmp, `${name}.was`));
+        symlinkSync(victim, join(tmp, name));
+        prompt(d, "l1", { TMPDIR: tmp });
+      }
+      rows.push(["a symlink at the record's name is replaced, its target unchanged", Boolean(name) && readFileSync(victim, "utf8") === "keep\n" && lstatSync(join(tmp, name)).isFile()]);
+    }
+    {
+      // #146: the record keeps the codes of the findings already there (codes only, repeats kept); the matching stop does
+      // not block on them, by count. A missing, cut or garbled list, or a scan that is not whole, passes none.
+      const X = "src/x.js";
+      const sup = "// eslint-disable-next-line\nrun();\n";
+      const put = (d, files) => {
+        for (const [name, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(d, name)), { recursive: true });
+          writeFileSync(join(d, name), text);
+        }
+      };
+      // The user's work in progress: a suppression in a tracked file and an untracked test file that starts with one.
+      const dirty = (d) => put(d, { [X]: sup, "tests/b.test.js": '/* eslint-disable */\nit("b", () => {});\n' });
+      const turn = (vars = {}) => {
+        const tmp = fresh("dod-base-tmp");
+        const d = repo({ [X]: "run();\n" });
+        dirty(d);
+        return [d, { TMPDIR: tmp, ...vars }, tmp];
+      };
+      const stopOf = (d, sid, v) => hook(d, { hook_event_name: "Stop", session_id: sid }, v);
+      const third = (tmp) => {
+        const [name] = records(tmp);
+        return name ? readFileSync(join(tmp, name), "utf8").split("\n")[2] : undefined;
+      };
+      {
+        const [d, v, tmp] = turn();
+        prompt(d, "a1", v);
+        const kept = third(tmp);
+        rows.push(["#146 the record's third line holds the codes only: two 8-hex codes for the two findings already there", /^\["[0-9a-f]{8}","[0-9a-f]{8}"\]$/.test(kept ?? "")]);
+        rows.push(["#146 scenario A: a dirty tree, a turn that changes nothing → passes (it blocked before)", !blocks(stopOf(d, "a1", v))]);
+      }
+      {
+        const tmp = fresh("dod-base-tmp");
+        const d = repo();
+        put(d, { "tests/b.test.js": 'it.skip("b", () => {});\n' });
+        prompt(d, "u1", { TMPDIR: tmp });
+        rows.push(["#146 an untracked test file with a skip, there before the turn → passes (it blocked before)", !blocks(stopOf(d, "u1", { TMPDIR: tmp }))]);
+      }
+      {
+        const [d, v, tmp] = turn();
+        prompt(d, "n1", v);
+        put(d, { [T]: skipped });
+        const o = outOf(stopOf(d, "n1", v));
+        rows.push(["#146 a new skip on a dirty tree blocks, and the block names only it", o.includes('"decision":"block"') && o.includes("adds `it.skip(`") && !o.includes("eslint-disable")]);
+        prompt(d, "n1", v);
+        rows.push(["#146 a block, a new prompt (the record is not renewed), then the stop blocks again", blocks(stopOf(d, "n1", v)) && records(tmp).length === 1]);
+      }
+      {
+        const [d, v] = turn();
+        prompt(d, "c1", v);
+        commit(d, { [T]: skipped });
+        const o = outOf(stopOf(d, "c1", v));
+        rows.push(["#146 a skip made and committed in the turn on a dirty tree (the old work committed with it) blocks on the skip only", o.includes("adds `it.skip(`") && !o.includes("eslint-disable")]);
+      }
+      {
+        const [d, v] = turn();
+        put(d, { [T]: skipped });
+        prompt(d, "s1", v);
+        put(d, { [T]: `${skipped}it.skip("other", () => {});\n` });
+        rows.push(["#146 a second skip in a test file that already had one blocks", blocks(stopOf(d, "s1", v))]);
+      }
+      {
+        // The same marker in the same place again has the same code: the count tells it apart.
+        const [d, v] = turn();
+        prompt(d, "r1", v);
+        put(d, { [X]: `${sup}${sup}` });
+        rows.push(["#146 an identical suppression in the same context, added once more, blocks: the codes are counted", blocks(stopOf(d, "r1", v))]);
+      }
+      {
+        const got = [];
+        for (const junk of [null, '["zz']) {
+          const [d, v, tmp] = turn();
+          prompt(d, "k1", v);
+          const [name] = records(tmp);
+          const [sha, modes] = readFileSync(join(tmp, name), "utf8").split("\n");
+          writeFileSync(join(tmp, name), junk === null ? `${sha}\n${modes}` : `${sha}\n${modes}\n${junk}`);
+          got.push(blocks(stopOf(d, "k1", v)));
+        }
+        rows.push(["#146 a record whose code list is cut off or garbled lets nothing pass: the old work blocks", got.every(Boolean)]);
+      }
+      {
+        const [d, v, tmp] = turn({ ENSEMBLE_DOD_RECORD_MS: "1" });
+        prompt(d, "t1", v);
+        rows.push(["#146 a record scan past its deadline keeps the base and no codes: the old work blocks", records(tmp).length === 1 && third(tmp) === undefined && blocks(stopOf(d, "t1", v))]);
+      }
+      {
+        // Seventeen untracked test files of 1 MiB each reach the 16 MiB read cap: the scan is not whole.
+        const [d, v, tmp] = turn();
+        const mib = "x\n".repeat(512 * 1024);
+        for (let i = 0; i < 17; i++) put(d, { [`tests/big${i}.test.txt`]: mib });
+        prompt(d, "b1", v);
+        rows.push(["#146 a record scan that reaches the 16 MiB read cap keeps no codes: the old work blocks", records(tmp).length === 1 && third(tmp) === undefined && blocks(stopOf(d, "b1", v))]);
+      }
+      {
+        const [d, v] = turn();
+        const s = hook(d, { hook_event_name: "SubagentStart", agent_id: "e1" }, v);
+        rows.push(["#146 scenario B: an Explore-like sub-agent on a dirty tree that changes nothing → passes (it blocked before)", s.status === 0 && outOf(s) === "" && !blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "e1" }, v))]);
+      }
+      {
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        prompt(d, "p1", v);
+        put(d, { [T]: skipped });
+        // The real payload: a sub-agent's start carries the main session's id, whose turn marker is there.
+        hook(d, { hook_event_name: "SubagentStart", session_id: "p1", agent_id: "r1" }, v);
+        const sub = hook(d, { hook_event_name: "SubagentStop", session_id: "p1", agent_id: "r1" }, v);
+        rows.push(["#146 the main session's skip, made before a sub-agent starts, passes at the sub-agent's stop and blocks at the main stop", !blocks(sub) && blocks(stopOf(d, "p1", v))]);
+      }
+      {
+        // A sub-agent's record holds codes hashed with the worktree: in another worktree the same change blocks.
+        const [d, v] = turn();
+        const W = join(fresh("dod-base-wt"), "w");
+        gitc(d, "worktree", "add", "-q", "--detach", W);
+        hook(d, { hook_event_name: "SubagentStart", agent_id: "w1" }, v);
+        put(W, { [X]: sup });
+        rows.push(["#146 a sub-agent that makes the same change in another worktree than its start's blocks", blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "w1" }, v, W))]);
+      }
+      {
+        // A1: the turn moves to a sibling worktree and adds a skip there; a queued message makes a record for it late in
+        // the turn. That record keeps no codes (the turn marker is there), so the skip blocks.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        const W = join(fresh("dod-base-wt"), "w");
+        gitc(d, "worktree", "add", "-q", "--detach", W);
+        prompt(d, "q1", v);
+        put(W, { [T]: skipped });
+        hook(d, { hook_event_name: "UserPromptSubmit", session_id: "q1" }, v, W);
+        rows.push(["#146 A1: a skip in a sibling worktree, then a queued message there: the late record keeps no codes, the stop blocks", blocks(hook(d, { hook_event_name: "Stop", session_id: "q1" }, v, W))]);
+      }
+      {
+        // A2: no commit at the first message (no record, but the turn marker); the turn makes the first commit, then a
+        // skip, then a queued message makes the record: no codes, so the skip blocks.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = project({ ".claude/commands.json": {}, [T]: body });
+        git("init", "-q", d);
+        prompt(d, "n2", v);
+        const none = records(tmp).length === 0;
+        gitc(d, "add", "-A");
+        gitc(d, "commit", "-q", "-m", "init");
+        put(d, { [T]: skipped });
+        prompt(d, "n2", v);
+        rows.push(["#146 A2: an unborn HEAD at the first message, a first commit and a skip, then a queued message: the stop blocks", none && records(tmp).length === 1 && blocks(stopOf(d, "n2", v))]);
+      }
+      {
+        // I3: the gate's stop is clean and clears the marker, then another Stop hook blocks and the turn goes on. The
+        // continuation's own stop carries stop_hook_active and the gate exits, but puts the marker back: the next record
+        // keeps no codes, so a skip made after the block still blocks.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        prompt(d, "i3", v);
+        const clean = !blocks(stopOf(d, "i3", v));
+        put(d, { [T]: skipped });
+        hook(d, { hook_event_name: "Stop", session_id: "i3", stop_hook_active: true }, v);
+        prompt(d, "i3", v);
+        rows.push(["#146 I3: a change made after another Stop hook's block, in the same turn, still blocks at the next stop", clean && third(tmp) === undefined && blocks(stopOf(d, "i3", v))]);
+      }
+      {
+        // The next turn after a stop that ended clean takes codes again: the user's work between the turns passes.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo({ [X]: "run();\n" });
+        prompt(d, "g1", v);
+        const clean = !blocks(stopOf(d, "g1", v));
+        dirty(d);
+        prompt(d, "g1", v);
+        rows.push(["#146 the next turn after a clean stop: the user's work made between the turns passes", clean && /^\["[0-9a-f]{8}","[0-9a-f]{8}"\]$/.test(third(tmp) ?? "") && !blocks(stopOf(d, "g1", v))]);
+      }
+      {
+        // C1 (P3-1): a turn end whose scan is not whole (the 16 MiB read cap: the skip in the file after the cap is
+        // missed) lets the turn end but keeps the turn marker, so the next turn's record keeps no codes and the skip
+        // blocks once the cap is gone. The record itself is still cleared: no base kept for good.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        const mib = "x\n".repeat(512 * 1024);
+        for (let i = 0; i < 17; i++) put(d, { [`tests/big${i}.test.txt`]: mib });
+        prompt(d, "w2", v);
+        put(d, { "tests/z.test.js": 'it.skip("z", () => {});\n' });
+        const missed = !blocks(stopOf(d, "w2", v)) && records(tmp).length === 0;
+        mkdirSync(join(d, "data"), { recursive: true });
+        for (let i = 0; i < 17; i++) renameSync(join(d, `tests/big${i}.test.txt`), join(d, `data/big${i}.txt`));
+        prompt(d, "w2", v);
+        rows.push(["#146 C1: a turn end that is not whole clears the record but not the marker: the next turn's record keeps no codes and the missed skip blocks", missed && third(tmp) === undefined && blocks(stopOf(d, "w2", v))]);
+      }
+      {
+        // P3-1: with dod-gate off through the project file, the user's line names no project file but the
+        // acknowledgement and the variable, and the variable then silences the gate.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        prompt(d, "o1", v);
+        put(d, { ".claude/ensemble.json": JSON.stringify({ hooks: { "dod-gate": "off" } }) });
+        let msg = "";
+        try {
+          msg = JSON.parse(outOf(stopOf(d, "o1", v))).systemMessage ?? "";
+        } catch {
+          /* no block */
+        }
+        rows.push(["#146 P3-1: the gate off through a project file: the off line names the acknowledgement and ENSEMBLE_DOD_GATE, not the file", msg.includes("ensemble.weakenAck") && msg.includes("ENSEMBLE_DOD_GATE=off") && !/to switch this hook off: .* in /.test(msg)]);
+        rows.push(["#146 P3-1: ENSEMBLE_DOD_GATE=off from outside the project then silences it", !blocks(stopOf(d, "o1", { ...v, ENSEMBLE_DOD_GATE: "off" }))]);
+      }
+    }
+    for (const [label, good] of rows) good ? ok(`dod-gate.mjs test-weaken base: ${label}`) : fail(`dod-gate.mjs test-weaken base: ${label}`);
+  }
+
+  // dod-gate's test-weaken acknowledgement: each finding has a code; the block lists only the unacknowledged ones and
+  // one command that records them all, the ones past the list included, in the repository's own git config.
+  {
+    const gitc = (d, ...a) => git("-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a);
+    const T = "tests/a.test.js";
+    const body = 'it("adds", () => {\n  expect(add(1, 1)).toBe(2);\n});\n';
+    const repo = (head = {}, work = {}) => {
+      const d = project({ ".claude/commands.json": {}, [T]: body, ...head });
+      git("init", "-q", d);
+      gitc(d, "add", "-A");
+      gitc(d, "commit", "-q", "-m", "init");
+      for (const [name, text] of Object.entries(work)) writeFileSync(join(d, name), text);
+      return d;
+    };
+    const reasonOf = (o) => { try { return JSON.parse(o).reason ?? ""; } catch { return ""; } };
+    // The command the block prints, parsed: [its folder (null when it has no -C), its codes]. The folder is read up to
+    // `" config`, so a `"` inside it would show.
+    const commandOf = (reason) => { const m = /git (?:-C "(.*?)" )?config --local --add ensemble\.weakenAck "([0-9a-f]{8}(?: [0-9a-f]{8})*)"/.exec(reason); return m ? [m[1] ?? null, m[2]] : null; };
+    const ack = (cmd, where = cmd?.[0]) => cmd && where && git("-C", where, "config", "--local", "--add", "ensemble.weakenAck", cmd[1]);
+    const reason = (d, vars = {}) => reasonOf(outOf(stop(d, vars)));
+    const skipLine = (n) => `it.skip("later ${n}", () => {});\n`;
+    const rows = [];
+    {
+      const d = repo({}, { [T]: `${body}${skipLine(1)}` });
+      const r1 = reason(d);
+      const c1 = commandOf(r1);
+      rows.push(["the block names a code and one command", Boolean(c1) && r1.includes(`${c1[1]} ${T} adds`)]);
+      ack(c1);
+      rows.push(["block → the command → the same change passes", reason(d) === ""]);
+      writeFileSync(join(d, T), `${body}${skipLine(1)}${skipLine(2)}`);
+      const r2 = reason(d);
+      const c2 = commandOf(r2);
+      rows.push(["a second, new weakening blocks and lists only itself", Boolean(c2) && c2[1].split(" ").length === 1 && c2[1] !== c1?.[1] && !r2.includes(c1?.[1])]);
+      ack(c2);
+      writeFileSync(join(d, T), `${body}${skipLine(2)}`);
+      rows.push(["an undone finding does not re-block the acknowledged ones", reason(d) === ""]);
+      writeFileSync(join(d, "tests", "b.test.js"), skipLine(2));
+      const r3 = reason(d);
+      rows.push(["the same line in another file is another finding: it blocks", commandOf(r3)?.[1].split(" ").length === 1 && r3.includes("tests/b.test.js adds")]);
+    }
+    {
+      const lines = [1, 2, 3, 4, 5, 6, 7].map(skipLine).join("");
+      const d = repo({}, { [T]: `${body}${lines}` });
+      const r = reason(d);
+      const c = commandOf(r);
+      rows.push(["seven findings: six listed, the seventh named as one more", r.includes("; and 1 more")]);
+      rows.push(["one command records all seven", c?.[1].split(" ").length === 7]);
+      ack(c);
+      rows.push(["seven findings → one command → pass", reason(d) === ""]);
+      // A long list can be given in parts: each command adds its codes, and the gate reads them all.
+      const p = repo({}, { [T]: `${body}${lines}` });
+      const codes = commandOf(reason(p))?.[1].split(" ") ?? [];
+      for (const part of [codes.slice(0, 3), codes.slice(3)]) git("-C", p, "config", "--local", "--add", "ensemble.weakenAck", part.join(" "));
+      rows.push(["seven findings → two commands, each with part of the codes → pass", codes.length === 7 && reason(p) === ""]);
+    }
+    {
+      // Two repositories with the same change have the same codes: an acknowledgement counts only where it was recorded.
+      const A = repo({}, { [T]: `${body}${skipLine(1)}` });
+      const B = repo({}, { [T]: `${body}${skipLine(1)}` });
+      ack(commandOf(reason(A)), B);
+      rows.push(["an acknowledgement in another repository does not count", commandOf(reason(A)) !== null && reason(B) === ""]);
+      const h = fresh("dod-ack-home");
+      spawnSync("git", ["config", "--global", "--add", "ensemble.weakenAck", commandOf(reason(A))?.[1] ?? "none"], { env: env({ HOME: h }), encoding: "utf8" });
+      rows.push(["an acknowledgement in the user's global git config does not count", commandOf(reason(A, { HOME: h })) !== null]);
+    }
+    {
+      // A test deleted together with the code it tested blocks by design; the acknowledgement clears it.
+      const d = repo({ "src/add.js": "module.exports = (a, b) => a + b;\n", "tests/add.test.js": 'test("add", () => {\n  expect(add(1, 1)).toBe(2);\n});\n' });
+      gitc(d, "rm", "-q", "src/add.js", "tests/add.test.js");
+      const c = commandOf(reason(d));
+      rows.push(["a test deleted with the code it tested blocks", Boolean(c)]);
+      ack(c);
+      rows.push(["and the acknowledgement clears it", reason(d) === ""]);
+    }
+    {
+      // The green stamp is about the checks: a weakening on a tree stamped green still blocks; after its acknowledgement
+      // the next stop passes without running the checks; withdrawn on the unchanged tree, the block comes back.
+      const tmp = fresh("dod-ack-tmp");
+      const count = join(fresh("dod-ack-count"), "runs");
+      writeFileSync(count, "");
+      const runs = () => readFileSync(count, "utf8").length;
+      const d = repo({ ".claude/commands.json": { checks: { ok: ["node", "-e", "require('fs').appendFileSync(process.env.ZZ_DOD_COUNT,'x')"] } } }, { [T]: `${body}${skipLine(1)}` });
+      const v = { TMPDIR: tmp, ZZ_DOD_COUNT: count };
+      const first = reason(d, v);
+      const again = reason(d, v);
+      rows.push(["a weakening on a tree whose stamp is green still blocks, without running the checks again", commandOf(first) !== null && commandOf(again) !== null && runs() === 1]);
+      ack(commandOf(again));
+      const passed = stop(d, v);
+      rows.push(["after an acknowledgement on a tree whose checks were green, the next stop passes without running them", !outOf(passed).includes('"decision":"block"') && runs() === 1]);
+      git("-C", d, "config", "--local", "--unset-all", "ensemble.weakenAck");
+      rows.push(["a withdrawn acknowledgement on the unchanged tree blocks again", commandOf(reason(d, v)) !== null && runs() === 1]);
+    }
+    {
+      // The main session green, a commit inside the turn, a reviewer's stop, the next main Stop, a second reviewer's
+      // stop: on the unchanged tree the checks run once.
+      const tmp = fresh("dod-ack-tmp");
+      const count = join(fresh("dod-ack-count"), "runs");
+      writeFileSync(count, "");
+      const d = repo({ ".claude/commands.json": { checks: { ok: ["node", "-e", "require('fs').appendFileSync(process.env.ZZ_DOD_COUNT,'x')"] } }, "a.txt": "a\n" });
+      const v = { TMPDIR: tmp, ZZ_DOD_COUNT: count };
+      const at = (payload) => run(join(L, "hooks", "dod-gate.mjs"), { cwd: d, ...payload }, { cwd: d, vars: { CLAUDE_PROJECT_DIR: d, ...v } });
+      at({ hook_event_name: "UserPromptSubmit", session_id: "s" });
+      writeFileSync(join(d, "a.txt"), "b\n");
+      gitc(d, "commit", "-qam", "work");
+      at({ hook_event_name: "Stop", session_id: "s" });
+      at({ hook_event_name: "SubagentStart", session_id: "s", agent_id: "rev1" });
+      at({ hook_event_name: "SubagentStop", session_id: "s", agent_id: "rev1" });
+      at({ hook_event_name: "Stop", session_id: "s" });
+      at({ hook_event_name: "SubagentStart", session_id: "s", agent_id: "rev2" });
+      at({ hook_event_name: "SubagentStop", session_id: "s", agent_id: "rev2" });
+      rows.push(["a commit in the turn, then reviewers' stops and the main Stop on the unchanged tree: the checks run once", readFileSync(count, "utf8").length === 1]);
+    }
+    {
+      // A marker's code names the test it marks: acknowledged on a(), the same marker on b() in the same file blocks.
+      const rs = (n) => `#[test]\nfn ${n}() {\n    assert_eq!(1, 1);\n}\n`;
+      const java = (m) => `class FooTest {\n${["a", "b"].map((n) => `${m.includes(n) ? "  @Disabled\n" : ""}  @Test\n  void ${n}() {\n    assertEquals(1, 1);\n  }\n`).join("")}}\n`;
+      const go = (m) => `package add\n${["A", "B"].map((n) => `\nfunc Test${n}(t *testing.T) {\n${m.includes(n) ? '\tt.Skip("flaky")\n' : ""}\tif Add(1, 1) != 2 {\n\t\tt.Fatal("add")\n\t}\n}\n`).join("")}`;
+      const cs = (m) => `public class AddTests {\n${["A", "B"].map((n) => `  [Test]\n${m.includes(n) ? "  [Ignore]\n" : ""}  public void ${n}() {\n    Assert.Equal(1, 1);\n  }\n`).join("")}}\n`;
+      // An in-body skip after a helper line that takes `t`, the same in every test: the test's declaration tells them
+      // apart. node:test's `t => {` (no parentheses) too.
+      const goSetup = (m) => `package add\n${["A", "B"].map((n) => `\nfunc Test${n}(t *testing.T) {\n\tsetup(t)\n${m.includes(n) ? '\tt.Skip("slow")\n' : ""}\tcheck()\n}\n`).join("")}`;
+      const nodeT = (param) => (m) => ["a", "b"].map((n) => `test("${n}", ${param} => {\n  setup(t);\n${m.includes(n) ? '  t.skip("slow");\n' : ""}  check();\n});\n`).join("");
+      const cases = [
+        ["#[ignore] above #[test]", "tests/add.rs", (m) => `${m.includes("a") ? "#[ignore]\n" : ""}${rs("a")}${m.includes("b") ? "#[ignore]\n" : ""}${rs("b")}`, "a", "b"],
+        ["@Disabled above @Test", "src/test/FooTest.java", java, "a", "b"],
+        ["the same t.Skip(\"…\") line as the first statement of two Go tests", "add_test.go", go, "A", "B"],
+        ["[Ignore] between [Test] and the method", "AddTests.cs", cs, "A", "B"],
+        ["the same t.Skip(\"…\") after a shared setup(t) line in two Go tests", "add_test.go", goSetup, "A", "B"],
+        ["node:test's t.skip(\"…\") after setup(t) in two (t) => tests", T, nodeT("(t)"), "a", "b"],
+        ["node:test's t.skip(\"…\") after setup(t) in two async (t) => tests", T, nodeT("async (t)"), "a", "b"],
+        ["node:test's t.skip(\"…\") after setup(t) in two t => tests (no parentheses)", T, nodeT("t"), "a", "b"],
+      ];
+      for (const [label, file, text, a, b] of cases) {
+        const d = repo({ [file]: text("") }, { [file]: text(a) });
+        const c = commandOf(reason(d));
+        ack(c);
+        gitc(d, "add", "-A");
+        gitc(d, "commit", "-q", "-m", "a acknowledged");
+        writeFileSync(join(d, file), text(a + b));
+        rows.push([`${label}: acknowledged on the first test, the same marker on the second blocks`, Boolean(c) && commandOf(reason(d)) !== null]);
+      }
+      {
+        // A project nested in a subfolder of its repository: the diff names files from the repository's top.
+        const two = (m) => `${m.includes("a") ? "#[ignore]\n" : ""}${rs("a")}${m.includes("b") ? "#[ignore]\n" : ""}${rs("b")}`;
+        const d = repo({ "sub/.claude/commands.json": "{}", "sub/tests/add.rs": two("") }, { "sub/tests/add.rs": two("a") });
+        const S = join(d, "sub");
+        const c = commandOf(reason(S));
+        ack(c);
+        gitc(d, "add", "-A");
+        gitc(d, "commit", "-q", "-m", "a acknowledged");
+        writeFileSync(join(S, "tests", "add.rs"), two("ab"));
+        rows.push(["a nested project: acknowledged on the first test, the same marker on the second blocks", Boolean(c) && commandOf(reason(S)) !== null]);
+      }
+      // An untracked test file is named from the repository's top, as the diff names it: its acknowledged skip still
+      // passes once the file is staged, in a nested project and in an ordinary repository.
+      for (const nested of [true, false]) {
+        const d = repo(nested ? { "sub/.claude/commands.json": "{}", "sub/tests/keep.test.js": body } : {});
+        const S = nested ? join(d, "sub") : d;
+        writeFileSync(join(S, "tests", "new.test.js"), 'it.skip("n", () => {});\n');
+        const c = commandOf(reason(S));
+        ack(c);
+        gitc(d, "add", "-A");
+        rows.push([`${nested ? "a nested project" : "an ordinary repository"}: an acknowledged untracked skip still passes after git add`, Boolean(c) && reason(S) === ""]);
+      }
+      {
+        const d = repo();
+        writeFileSync(join(d, "tests", "new one.test.js"), 'it.skip("n", () => {});\n');
+        const c = commandOf(reason(d));
+        ack(c);
+        gitc(d, "add", "-A");
+        rows.push(["a file name with a space: an acknowledged untracked skip still passes after git add", Boolean(c) && reason(d) === ""]);
+      }
+      // A non-ASCII name: git's default core.quotePath writes it in octal escapes in a diff, but raw when untracked.
+      const E = String.fromCodePoint(0xe9);
+      {
+        const d = repo();
+        writeFileSync(join(d, "tests", `${E}.test.js`), 'it.skip("n", () => {});\n');
+        const c = commandOf(reason(d));
+        ack(c);
+        gitc(d, "add", "-A");
+        rows.push(["a non-ASCII file name: an acknowledged untracked skip still passes after git add", Boolean(c) && reason(d) === ""]);
+      }
+      {
+        const d = repo({ [`tests/${E}.test.js`]: body });
+        gitc(d, "mv", `tests/${E}.test.js`, `${E}.js`);
+        const r = reason(d);
+        rows.push(["a non-ASCII test file moved out of the test paths: blocks and names the new file as written", commandOf(r) !== null && r.includes(`\`${E}.js\``)]);
+      }
+      // A deleted assertion's code names its test: the same line deleted and acknowledged in one test, committed, then
+      // deleted in another test blocks.
+      const repeated = [
+        ["Go's t.Fatal(err)", "add_test.go", (m) => `package add\n${["A", "B"].map((n) => `\nfunc Test${n}(t *testing.T) {\n\terr := run()\n\tif err != nil {\n${m.includes(n) ? "" : "\t\tt.Fatal(err)\n"}\t}\n}\n`).join("")}`, "A", "B"],
+        ["testify's require.NoError(t, err)", "add_test.go", (m) => `package add\n${["A", "B"].map((n) => `\nfunc Test${n}(t *testing.T) {\n\terr := run()\n${m.includes(n) ? "" : "\trequire.NoError(t, err)\n"}\tcheck()\n}\n`).join("")}`, "A", "B"],
+        ["XCTest's XCTAssertTrue(ok)", "Tests/AppTests/AddTests.swift", (m) => `import XCTest\n\nfinal class AddTests: XCTestCase {\n${["A", "B"].map((n) => `    func test${n}() {\n        let ok = run()\n${m.includes(n) ? "" : "        XCTAssertTrue(ok)\n"}    }\n`).join("")}}\n`, "A", "B"],
+        ["JavaScript's expect(ok).toBe(true)", T, (m) => ["a", "b"].map((n) => `it("${n}", () => {\n  const ok = run();\n${m.includes(n) ? "" : "  expect(ok).toBe(true);\n"}});\n`).join(""), "a", "b"],
+        // The walk passes over a line with no letter or digit: a blank line, an Allman brace.
+        ["Go's require.NoError(t, err) below a blank line", "add_test.go", (m) => `package add\n${["A", "B"].map((n) => `\nfunc Test${n}(t *testing.T) {\n\terr := run()\n\n${m.includes(n) ? "" : "\trequire.NoError(t, err)\n"}\tcheck()\n}\n`).join("")}`, "A", "B"],
+        ["C#'s Assert.True(ok) in Allman braces", "AddTests.cs", (m) => `public class AddTests\n{\n${["A", "B"].map((n) => `    [Fact]\n    public void ${n}()\n    {\n        var ok = Run();\n${m.includes(n) ? "" : "        Assert.True(ok);\n"}    }\n`).join("")}}\n`, "A", "B"],
+        // The assertion is the second deleted line of its hunk: its base line is counted from the hunk's start.
+        ["a two-line deletion whose second line is require.NoError(t, err)", "add_test.go", (m) => `package add\n${["A", "B"].map((n) => `\nfunc Test${n}(t *testing.T) {\n\terr := run()\n${m.includes(n) ? "" : "\tcheck(t)\n\trequire.NoError(t, err)\n"}\tdone()\n}\n`).join("")}`, "A", "B"],
+      ];
+      repeated.push(["Go's t.Fatal(err) in a file whose name holds a space (my add_test.go)", "my add_test.go", repeated[0][2], "A", "B"]);
+      repeated.push(["Go's t.Fatal(err) in a file with a non-ASCII name", `add${E}_test.go`, repeated[0][2], "A", "B"]);
+      for (const [label, file, text, a, b] of repeated) {
+        const d = repo({ [file]: text("") }, { [file]: text(a) });
+        const c = commandOf(reason(d));
+        ack(c);
+        gitc(d, "add", "-A");
+        gitc(d, "commit", "-q", "-m", "a acknowledged");
+        writeFileSync(join(d, file), text(a + b));
+        rows.push([`${label} deleted in one test and acknowledged, then deleted in another test: blocks`, Boolean(c) && commandOf(reason(d)) !== null]);
+      }
+      {
+        // The code is read from the base's version of the file: lines added above the test leave it as it was.
+        const [, file, text] = repeated[0];
+        const d = repo({ [file]: text("") }, { [file]: text("A") });
+        const c = commandOf(reason(d));
+        ack(c);
+        writeFileSync(join(d, file), text("A").replace("package add\n", "package add\n\nfunc helper() int {\n\treturn 1\n}\n"));
+        rows.push(["a deleted assertion's acknowledged code holds when lines are added above its test", Boolean(c) && reason(d) === ""]);
+        // The residual: the same line twice in one test shares a code.
+        const twice = (k) => `package add\n\nfunc TestA(t *testing.T) {\n${["", ""].map((_, i) => `\tif err := run(); err != nil {\n${i < k ? "" : "\t\tt.Fatal(err)\n"}\t}\n`).join("")}}\n`;
+        const r = repo({ "add_test.go": twice(0) }, { "add_test.go": twice(1) });
+        const c2 = commandOf(reason(r));
+        ack(c2);
+        gitc(r, "add", "-A");
+        gitc(r, "commit", "-q", "-m", "first acknowledged");
+        writeFileSync(join(r, "add_test.go"), twice(2));
+        rows.push(["the same assertion line deleted twice in one test shares a code (the named residual)", Boolean(c2) && reason(r) === ""]);
+        // Deleted together, the two give one finding: one code in the command, once.
+        const r2 = reason(repo({ "add_test.go": twice(0) }, { "add_test.go": twice(2) }));
+        rows.push(["the same assertion line deleted twice in one test gives one finding and its code once", commandOf(r2)?.[1].split(" ").length === 1 && r2.includes("acknowledge it with one command")]);
+      }
+      // A `checks` change acknowledged; a later change of the same check blocks again.
+      const cfg = (test) => JSON.stringify({ checks: { test } });
+      const d = repo({ ".claude/commands.json": { checks: { test: ["node", "-e", "0"] } } }, { ".claude/commands.json": cfg(["node", "-e", "0", "x"]) });
+      const c = commandOf(reason(d));
+      ack(c);
+      const quiet = reason(d) === "";
+      writeFileSync(join(d, ".claude", "commands.json"), cfg(["true"]));
+      rows.push(["a checks entry changed and acknowledged, then changed again: blocks", Boolean(c) && quiet && commandOf(reason(d)) !== null]);
+    }
+    {
+      // The code holds when the change is committed, in the next turn, and with lines added above the test: a red check
+      // keeps the turn's base, so the acknowledged marker stays in the diff throughout.
+      const tmp = fresh("dod-ack-tmp");
+      const v = { TMPDIR: tmp };
+      const rs = (n, m = "") => `${m}#[test]\nfn ${n}() {\n    assert_eq!(1, 1);\n}\n`;
+      const d = repo({ ".claude/commands.json": { checks: { flag: ["node", "-e", "process.exit(require('fs').readFileSync('flag.txt', 'utf8').trim() === 'red' ? 1 : 0)"] } }, "flag.txt": "red\n", "tests/add.rs": rs("a") + rs("b") });
+      const at = (payload) => outOf(run(join(L, "hooks", "dod-gate.mjs"), { cwd: d, session_id: "s", ...payload }, { cwd: d, vars: { CLAUDE_PROJECT_DIR: d, ...v } }));
+      at({ hook_event_name: "UserPromptSubmit" });
+      writeFileSync(join(d, "tests", "add.rs"), rs("a") + rs("b", "#[ignore]\n"));
+      const c = commandOf(reasonOf(at({ hook_event_name: "Stop" })));
+      ack(c);
+      gitc(d, "add", "-A");
+      gitc(d, "commit", "-q", "-m", "b ignored");
+      const committed = at({ hook_event_name: "Stop" });
+      at({ hook_event_name: "Stop", stop_hook_active: true });
+      at({ hook_event_name: "UserPromptSubmit" });
+      writeFileSync(join(d, "flag.txt"), "green\n");
+      writeFileSync(join(d, "tests", "add.rs"), `// helpers\nfn one() -> i32 {\n    1\n}\n\n${rs("a")}${rs("b", "#[ignore]\n")}`);
+      const next = at({ hook_event_name: "Stop" });
+      rows.push(["an acknowledged marker stays quiet once committed, in the next turn, and with lines added above its test", Boolean(c) && committed.includes('"decision":"block"') && !committed.includes("ENSEMBLE_DOD_TEST_WEAKEN") && !next.includes('"decision":"block"')]);
+    }
+    {
+      // The residual: two occurrences with identical context share a code. And what re-blocks: a rename of the test
+      // under an acknowledged marker.
+      const mod = (n, m) => `mod ${n} {\n    use super::*;\n${m ? "    #[ignore]\n" : ""}    #[test]\n    fn a() {\n        assert_eq!(1, 1);\n    }\n}\n`;
+      const d = repo({ "tests/add.rs": mod("x", false) + mod("y", false) }, { "tests/add.rs": mod("x", true) + mod("y", false) });
+      ack(commandOf(reason(d)));
+      writeFileSync(join(d, "tests", "add.rs"), mod("x", true) + mod("y", true));
+      rows.push(["the same marker over an identically placed test passes: identical context shares a code (the named residual)", reason(d) === ""]);
+      const r = repo({ "tests/add.rs": "#[test]\nfn a() {\n    assert_eq!(1, 1);\n}\n" }, { "tests/add.rs": "#[ignore]\n#[test]\nfn a() {\n    assert_eq!(1, 1);\n}\n" });
+      ack(commandOf(reason(r)));
+      writeFileSync(join(r, "tests", "add.rs"), "#[ignore]\n#[test]\nfn a2() {\n    assert_eq!(1, 1);\n}\n");
+      rows.push(["a rename of the test under an acknowledged marker blocks again", commandOf(reason(r)) !== null]);
+    }
+    {
+      // The printed command carries the worktree's path inside double quotes only when no shell reads anything into it
+      // there; else it has no -C and names the path as plain text. The command is parsed, never run.
+      const at = (leaf) => {
+        const d = join(fresh("dod-ack-path"), leaf);
+        mkdirSync(join(d, "tests"), { recursive: true });
+        mkdirSync(join(d, ".claude"));
+        writeFileSync(join(d, ".claude", "commands.json"), "{}");
+        writeFileSync(join(d, T), body);
+        git("init", "-q", d);
+        gitc(d, "add", "-A");
+        gitc(d, "commit", "-q", "-m", "init");
+        writeFileSync(join(d, T), `${body}${skipLine(1)}`);
+        return [d, reason(d)];
+      };
+      // PowerShell reads U+201C, U+201D and U+201E as a double quote.
+      const bad = ["p$(touch PWNED)", "p`touch PWNED`", ...(process.platform === "win32" ? [] : ['q"; touch PWNED; echo "']), "ps\u{201d}; echo PWNED; echo \u{201c}x", "ps\u{201e}; echo PWNED"];
+      for (const leaf of bad) {
+        const [d, r] = at(leaf);
+        const c = commandOf(r);
+        rows.push([`a folder named ${JSON.stringify(leaf)}: the command has no -C, the path is named as plain text`, Boolean(c) && c[0] === null && !r.includes("git -C") && r.includes(`The worktree's path: ${d}.`) && !existsSync(join(dirname(d), "PWNED"))]);
+      }
+      // Letters of any script, an accented one composed or decomposed (a letter and a combining mark), and a space.
+      for (const leaf of ["p q", "caf\u{e9} q", "cafe\u{301} q", "\u{434}\u{430}\u{43d}\u{43d}\u{44b}\u{435} q"]) {
+        const [d, r] = at(leaf);
+        rows.push([`a folder named ${JSON.stringify(leaf)}: -C "<path>"`, commandOf(r)?.[0] === d]);
+      }
+    }
+    for (const [label, good] of rows) good ? ok(`dod-gate.mjs test-weaken acknowledgement: ${label}`) : fail(`dod-gate.mjs test-weaken acknowledgement: ${label}`);
+  }
+
+  // dod-gate with nothing to run (no checks, the test-weaken check off by its switch or by the profile) ends before the
+  // work tree's git calls; a check or the test-weaken check still reaches git. A git stub first on the PATH counts the
+  // calls. The check is on by default, so the rows with nothing to run turn it off explicitly.
   if (process.platform !== "win32" && started("dod-gate.mjs")) {
     const bin = fresh("dod-git-stub");
     const count = join(bin, "calls");
@@ -2567,11 +3820,13 @@ if (!projectMode) {
       return r.status === 0 ? readFileSync(count, "utf8").length : -1;
     };
     const rows = [
-      ["no checks → no git call", calls({ ".claude/commands.json": { format: "true" } }) === 0],
-      ["no commands.json → no git call", calls({ ".claude/settings.json": {} }) === 0],
+      ["no checks, the test-weaken check off → no git call", calls({ ".claude/commands.json": { format: "true" } }, { ENSEMBLE_DOD_TEST_WEAKEN: "off" }) === 0],
+      ["no checks, profile off → no git call", calls({ ".claude/commands.json": { format: "true" } }, { ENSEMBLE_PROFILE: "off" }) === 0],
+      ["no commands.json, the test-weaken check off → no git call", calls({ ".claude/settings.json": {} }, { ENSEMBLE_DOD_TEST_WEAKEN: "off" }) === 0],
       ["a check → git runs", calls({ ".claude/commands.json": { checks: { ok: ["node", "-e", "0"] } } }) > 0],
-      ["no checks, the test-shrink check on → git runs", calls({ ".claude/commands.json": {} }, { ENSEMBLE_DOD_TEST_SHRINK: "on" }) > 0],
-      ["no checks, the test-weaken check on → git runs", calls({ ".claude/commands.json": {} }, { ENSEMBLE_DOD_TEST_WEAKEN: "on" }) > 0],
+      ["no checks, the default profile → git runs (the test-weaken check is on)", calls({ ".claude/commands.json": {} }) > 0],
+      ["no checks, profile off, the old ENSEMBLE_DOD_TEST_SHRINK=on → git runs", calls({ ".claude/commands.json": {} }, { ENSEMBLE_PROFILE: "off", ENSEMBLE_DOD_TEST_SHRINK: "on" }) > 0],
+      ["no checks, profile off, the test-weaken check on → git runs", calls({ ".claude/commands.json": {} }, { ENSEMBLE_PROFILE: "off", ENSEMBLE_DOD_TEST_WEAKEN: "on" }) > 0],
     ];
     for (const [label, good] of rows) good ? ok(`dod-gate.mjs early exit: ${label}`) : fail(`dod-gate.mjs early exit: ${label}`);
   }
@@ -2823,12 +4078,19 @@ if (!projectMode) {
     const all = Object.entries(reg.hooks).flatMap(([event, groups]) => groups.flatMap((g) => (g.hooks || []).map((h) => ({ event, ...h }))));
     const untimed = all.filter((h) => !(Number.isInteger(h.timeout) && h.timeout > 0));
     const budgetMs = Number(/const BUDGET_MS = Math\.min\(Number\(process\.env\.ENSEMBLE_DOD_BUDGET_MS\) \|\| (\d+), \1\);/.exec(readFileSync(join(OWN_HOOKS, "dod-gate.mjs"), "utf8"))?.[1]);
-    const isDod = (h) => h.args?.[0]?.endsWith("/hooks/dod-gate.mjs");
+    // The budget binds the stop entries; at a prompt or a sub-agent's start dod-gate only records HEAD.
+    const isDod = (h) => h.args?.[0]?.endsWith("/hooks/dod-gate.mjs") && /Stop$/.test(h.event);
     const tight = all.filter((h) => isDod(h) && !(budgetMs > 0 && h.timeout * 1000 - budgetMs >= 30000));
     if (!untimed.length) ok(`hooks.json: every registration (${all.length}) has an explicit timeout`);
     else fail(`hooks.json: registrations without a timeout: ${untimed.map((h) => `${h.event} ${String(h.args?.[0]).replace(/.*\//, "")}`).join(" | ")}`);
     if (all.some(isDod) && !tight.length && budgetMs > 0) ok(`hooks.json: dod-gate's budget (${budgetMs / 1000} s) is at least 30 s below its timeout`);
     else fail(`hooks.json: dod-gate's budget ${budgetMs} ms against timeouts ${all.filter(isDod).map((h) => h.timeout).join(", ") || "(dod-gate not found)"}`);
+    // The git calls after the checks get what is left of the budget, capped at 15 s and at least 1 s each.
+    const dod = readFileSync(join(OWN_HOOKS, "dod-gate.mjs"), "utf8");
+    const at = dod.indexOf("const left = () => Math.min(15000, Math.max(1000, BUDGET_MS - (Date.now() - started)));");
+    const gits = at < 0 ? [] : dod.slice(at).split("\n").filter((l) => l.includes('spawnSync("git"'));
+    if (gits.length && gits.every((l) => l.includes("timeout: left()"))) ok(`dod-gate.mjs: each of the ${gits.length} git calls after the checks is capped at 15 s (left())`);
+    else fail(`dod-gate.mjs: the post-check git calls: left() ${at < 0 ? "not found with its 15 s cap" : `missing on ${gits.filter((l) => !l.includes("timeout: left()")).length} of ${gits.length}`}`);
   }
 
   // Exec form: no shell parses an entry, so sh, Git Bash and PowerShell play no part, and a missing node or a crash
@@ -2839,24 +4101,25 @@ if (!projectMode) {
     const odd = all.filter((h) => h.command !== "node" || !h.args.length || h.args.slice(1).some((a) => !/^--[a-z-]+$/.test(a)));
     if (!odd.length) ok(`hooks.json: every entry (${all.length}) is exec form, node with a plugin file and flags only`);
     else fail(`hooks.json: entries outside the exec form: ${odd.map((h) => `${h.event} ${JSON.stringify([h.command, ...h.args])}`).join(" | ")}`);
-    // The count is pinned, so a handler added or dropped is a decision, not a side effect (the last four added:
-    // playbook-hints at session start, before a file, shell or agent call, and at a sub-agent's start and stop).
+    // The count is pinned, so a handler added or dropped is a decision, not a side effect (the last three added:
+    // dod-gate at the user's prompt and at a sub-agent's start, where it records the test-weaken check's base, and at
+    // StopFailure, where a clean scan clears it).
     const missing = all.filter((h) => !existsSync(join(OWN_HOOKS, "..", String(h.args[0]).replace("${CLAUDE_PLUGIN_ROOT}/", ""))));
-    if (all.length === 20 && !missing.length) ok("hooks.json: 20 handlers, each args[0] an existing plugin file");
-    else fail(`hooks.json: ${all.length} handlers (expected 20); missing files: ${missing.map((h) => h.args[0]).join(", ") || "(none)"}`);
+    if (all.length === 22 && !missing.length) ok("hooks.json: 22 handlers, each args[0] an existing plugin file");
+    else fail(`hooks.json: ${all.length} handlers (expected 22); missing files: ${missing.map((h) => h.args[0]).join(", ") || "(none)"}`);
     for (const s of ["memory-lint", "refs-check"]) {
       if (all.some((h) => h.args[0]?.endsWith(`/scripts/${s}.mjs`) && h.args[1] === "--hook")) ok(`hooks.json: ${s} runs in its hook mode (--hook)`);
       else fail(`hooks.json: ${s} is not registered with --hook`);
     }
-    const bashGuards = ["secret-guard", "tool-contract", "code-review-reminder"];
+    const bashGuards = ["secret-guard", "command-check"];
     const isGuard = (h) => h.args[0]?.endsWith("/hooks/secret-guard.mjs");
     const wrong = all.filter((h) => bashGuards.some((g) => h.args[0]?.endsWith(`/hooks/${g}.mjs`)) && h.matcher !== "Bash|PowerShell" && !(isGuard(h) && (h.matcher === "^mcp__" || h.matcher === "Read|Grep|ReadMcpResourceTool|Monitor")));
-    if (!wrong.length) ok("hooks.json: the three shell-command hooks match Bash|PowerShell (secret-guard also ^mcp__ and Read|Grep|ReadMcpResourceTool|Monitor)");
+    if (!wrong.length) ok("hooks.json: the two shell-command hooks match Bash|PowerShell (secret-guard also ^mcp__ and Read|Grep|ReadMcpResourceTool|Monitor)");
     else fail(`hooks.json: shell-command hooks not on Bash|PowerShell: ${wrong.map((h) => `${h.matcher} ${h.args[0]}`).join(" | ")}`);
     // One PreToolUse group `^mcp__` holding only the guard, and one `Read|Grep|ReadMcpResourceTool` group likewise. A matcher
     // of letters, digits, `_`, `-`, spaces, `,` and `|` is an exact list, any other character makes it an unanchored regex (hooks reference, "Matcher patterns"):
-    // each tool name below reaches exactly the hooks listed, so an MCP call never runs tool-contract or
-    // code-review-reminder, and a shell call runs the guard once.
+    // each tool name below reaches exactly the hooks listed, so an MCP call never runs command-check, and a shell call
+    // runs the guard once.
     const pre = reg.hooks.PreToolUse ?? [];
     const names = (g) => (g.hooks || []).map((h) => String(h.args?.[0] ?? "").replace(/^.*\/(hooks|scripts)\//, "").replace(/\.mjs$/, ""));
     const matches = (m, tool) => (m === undefined || m === "" || m === "*" ? true : /^[\w\s,|-]+$/.test(m) ? m.split(/[|,]/).map((s) => s.trim()).includes(tool) : new RegExp(m).test(tool));
@@ -2867,8 +4130,8 @@ if (!projectMode) {
       mcp__x__y: "secret-guard",
       mcp__plugin_p_server__tool: "secret-guard",
       "mcp__brave-search__web_search": "secret-guard",
-      Bash: "code-review-reminder,playbook-hints,secret-guard,tool-contract",
-      PowerShell: "code-review-reminder,playbook-hints,secret-guard,tool-contract",
+      Bash: "command-check,playbook-hints,secret-guard",
+      PowerShell: "command-check,playbook-hints,secret-guard",
       Agent: "model-guard,playbook-hints",
       Read: "playbook-hints,secret-guard",
       Grep: "secret-guard",
@@ -2898,9 +4161,9 @@ if (!projectMode) {
     for (const h of all) for (const n of names({ hooks: [h] })) (events[n] ??= new Set()).add(h.event);
     const gotEvents = Object.entries(events).map(([n, s]) => `${n}:${[...s].sort().join("+")}`).sort().join(" ");
     const wantEvents = [
-      "bmad-skill-residue:SessionStart", "code-review-reminder:PreToolUse", "dod-gate:Stop+SubagentStop", "format-on-edit:PostToolUse",
+      "bmad-skill-residue:SessionStart", "command-check:PreToolUse", "dod-gate:Stop+StopFailure+SubagentStart+SubagentStop+UserPromptSubmit", "format-on-edit:PostToolUse",
       "memory-capture:PreCompact+SessionStart", "memory-lint:SessionStart", "method-sync-check:SessionStart", "model-guard:PreToolUse",
-      "playbook-hints:PreToolUse+SessionStart+SubagentStart+SubagentStop", "refs-check:PostToolUse", "secret-guard:PreToolUse", "subagent-brief:SubagentStart", "tool-contract:PreToolUse",
+      "playbook-hints:PreToolUse+SessionStart+SubagentStart+SubagentStop", "refs-check:PostToolUse", "secret-guard:PreToolUse", "subagent-brief:SubagentStart",
     ].join(" ");
     if (gotEvents === wantEvents) ok("hooks.json: each handler is registered on its designed events");
     else fail(`hooks.json: handler events: ${gotEvents}, want ${wantEvents}`);
@@ -2914,22 +4177,182 @@ if (!projectMode) {
     else fail(`hooks.json: entries that exit non-zero with no shell: ${loud.map(({ e, r }) => `${e} → ${r.error?.code || r.status}`).join(" | ")}`);
   }
 
-  // PowerShell: the three shell-command hooks read the same tool_input.command, stay silent on ordinary
-  // PowerShell text, and still act on what they exist for.
+  // command-check: one switch with three modes (`on`, the default: the contract part; `all`: the contract part and the
+  // review reminder; `off`). The two old hooks' switches still work (deprecated aliases). Each part by level: a variable
+  // beats every file (the new one, then the part's old one); in a file the new key beats the old one; a project's file
+  // never lowers what the user's own variable or file set.
+  {
+    const contract = { discourage: [{ tool: "probe-legacy", use: "node" }, { tool: "gh", use: "node" }] };
+    const homeWith = (hooks) => {
+      const h = fresh("cc-home");
+      mkdirSync(join(h, ".claude"));
+      if (hooks) writeFileSync(join(h, ".claude", "ensemble.json"), JSON.stringify({ hooks }));
+      return h;
+    };
+    const cc = (command, { vars = {}, user, proj, local } = {}) => {
+      const D = project({ ".claude/commands.json": contract, ...(proj ? { ".claude/ensemble.json": { hooks: proj } } : {}), ...(local ? { ".claude/ensemble.local.json": { hooks: local } } : {}) });
+      return run(join(L, "hooks", "command-check.mjs"), { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, cwd: D }, { cwd: D, vars: { CLAUDE_PROJECT_DIR: D, HOME: homeWith(user), ...vars } });
+    };
+    // What each part does: the contract part on a discouraged tool, the reminder part on a push of a code branch.
+    const verdict = (setup) => {
+      const c = cc("probe-legacy --x", setup);
+      const m = cc("git push origin feature/x", setup);
+      const okExit = c.status === 0 && m.status === 0;
+      return `${okExit ? "" : "exit!"}${c.stdout.includes('"permissionDecision":"deny"') ? "deny" : "allow"},${m.stdout.includes("GATED CODE-REVIEW") ? "reminder" : "none"}`;
+    };
+    const rows = [
+      ["unset: the contract part only", {}, "deny,none"],
+      ["ENSEMBLE_COMMAND_CHECK=on: the contract part only", { vars: { ENSEMBLE_COMMAND_CHECK: "on" } }, "deny,none"],
+      ["ENSEMBLE_COMMAND_CHECK=all: both parts", { vars: { ENSEMBLE_COMMAND_CHECK: "all" } }, "deny,reminder"],
+      ["ENSEMBLE_COMMAND_CHECK=off: neither", { vars: { ENSEMBLE_COMMAND_CHECK: "off" } }, "allow,none"],
+      ['"command-check": "all" in ~/.claude/ensemble.json: both parts', { user: { "command-check": "all" } }, "deny,reminder"],
+      ['"command-check": "all" in the project\'s file: both parts (stricter than on)', { proj: { "command-check": "all" } }, "deny,reminder"],
+      ['"command-check": "off" in the project\'s file: ignored', { proj: { "command-check": "off" } }, "deny,none"],
+      ['user "all", project "on": the project cannot lower it', { user: { "command-check": "all" }, proj: { "command-check": "on" } }, "deny,reminder"],
+      ['project "all", ENSEMBLE_COMMAND_CHECK=on: only the variable lowers it', { vars: { ENSEMBLE_COMMAND_CHECK: "on" }, proj: { "command-check": "all" } }, "deny,none"],
+      // Deprecated aliases.
+      ["alias ENSEMBLE_CODE_REVIEW_REMINDER=on: both parts", { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" } }, "deny,reminder"],
+      ['alias "code-review-reminder": "on" in ~/.claude/ensemble.json: both parts', { user: { "code-review-reminder": "on" } }, "deny,reminder"],
+      ['alias "code-review-reminder": "on" in the project\'s file: both parts', { proj: { "code-review-reminder": "on" } }, "deny,reminder"],
+      ["alias ENSEMBLE_TOOL_CONTRACT=off: neither", { vars: { ENSEMBLE_TOOL_CONTRACT: "off" } }, "allow,none"],
+      ['alias "tool-contract": "off" in ~/.claude/ensemble.json: neither', { user: { "tool-contract": "off" } }, "allow,none"],
+      ['alias "tool-contract": "off" in the project\'s file: ignored, a guard', { proj: { "tool-contract": "off" } }, "deny,none"],
+      ["both aliases, reminder on and contract off: the reminder only", { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on", ENSEMBLE_TOOL_CONTRACT: "off" } }, "allow,reminder"],
+      // By level: the new variable beats the old ones; any variable beats every file, under either name.
+      ["ENSEMBLE_COMMAND_CHECK=on beats ENSEMBLE_CODE_REVIEW_REMINDER=on", { vars: { ENSEMBLE_COMMAND_CHECK: "on", ENSEMBLE_CODE_REVIEW_REMINDER: "on" } }, "deny,none"],
+      ["ENSEMBLE_COMMAND_CHECK=on beats ENSEMBLE_TOOL_CONTRACT=off", { vars: { ENSEMBLE_COMMAND_CHECK: "on", ENSEMBLE_TOOL_CONTRACT: "off" } }, "deny,none"],
+      ['ENSEMBLE_CODE_REVIEW_REMINDER=on beats "command-check": "on" in ~/.claude/ensemble.json', { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" }, user: { "command-check": "on" } }, "deny,reminder"],
+      ['ENSEMBLE_COMMAND_CHECK=all beats "tool-contract": "off" in ~/.claude/ensemble.json', { vars: { ENSEMBLE_COMMAND_CHECK: "all" }, user: { "tool-contract": "off" } }, "deny,reminder"],
+      ['ENSEMBLE_CODE_REVIEW_REMINDER=on beats "command-check": "on" in the project\'s file', { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" }, proj: { "command-check": "on" } }, "deny,reminder"],
+      ['ENSEMBLE_CODE_REVIEW_REMINDER=on beats "command-check": "off" in the project\'s file', { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" }, proj: { "command-check": "off" } }, "deny,reminder"],
+      ['ENSEMBLE_CODE_REVIEW_REMINDER=on beats both keys in the project\'s file', { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" }, proj: { "command-check": "on", "code-review-reminder": "off" } }, "deny,reminder"],
+      ['ENSEMBLE_CODE_REVIEW_REMINDER=off beats "command-check": "all" in the project\'s file', { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "off" }, proj: { "command-check": "all" } }, "deny,none"],
+      ['ENSEMBLE_TOOL_CONTRACT=off beats "command-check": "off" in the project\'s file', { vars: { ENSEMBLE_TOOL_CONTRACT: "off" }, proj: { "command-check": "off" } }, "allow,none"],
+      ['ENSEMBLE_TOOL_CONTRACT=off beats "command-check": "on" in the project\'s file', { vars: { ENSEMBLE_TOOL_CONTRACT: "off" }, proj: { "command-check": "on" } }, "allow,none"],
+      ['ENSEMBLE_TOOL_CONTRACT=off beats "tool-contract": "on" in the project\'s file', { vars: { ENSEMBLE_TOOL_CONTRACT: "off" }, proj: { "tool-contract": "on" } }, "allow,none"],
+      // In one file the new key beats the old one.
+      ['~/.claude/ensemble.json: "command-check": "on" beats "tool-contract": "off"', { user: { "command-check": "on", "tool-contract": "off" } }, "deny,none"],
+      ['~/.claude/ensemble.json: "command-check": "on" beats "code-review-reminder": "on"', { user: { "command-check": "on", "code-review-reminder": "on" } }, "deny,none"],
+      ['~/.claude/ensemble.json: "command-check": "off" beats "code-review-reminder": "on"', { user: { "command-check": "off", "code-review-reminder": "on" } }, "allow,none"],
+      // Across files, under either name, a project's file only raises what the user's file set.
+      ['user "command-check": "off", project "tool-contract": "on": the project tightens the contract part', { user: { "command-check": "off" }, proj: { "tool-contract": "on" } }, "deny,none"],
+      ['user "code-review-reminder": "on", project "command-check": "on": the reminder stays', { user: { "code-review-reminder": "on" }, proj: { "command-check": "on" } }, "deny,reminder"],
+      ['user "code-review-reminder": "on", project "code-review-reminder": "off": the reminder stays', { user: { "code-review-reminder": "on" }, proj: { "code-review-reminder": "off" } }, "deny,reminder"],
+      ['user "command-check": "all", project "code-review-reminder": "off": the reminder stays', { user: { "command-check": "all" }, proj: { "code-review-reminder": "off" } }, "deny,reminder"],
+      // Between a project's two files the stricter wins for each part, though the local file is read first.
+      ['local "command-check": "on", shared "command-check": "all": the reminder, all ranks above on', { local: { "command-check": "on" }, proj: { "command-check": "all" } }, "deny,reminder"],
+      ['local "code-review-reminder": "off", shared "code-review-reminder": "on": the reminder', { local: { "code-review-reminder": "off" }, proj: { "code-review-reminder": "on" } }, "deny,reminder"],
+      ['local "tool-contract": "off", shared "tool-contract": "on": the contract part', { local: { "tool-contract": "off" }, proj: { "tool-contract": "on" } }, "deny,none"],
+      // Within each switch, the variable beats the files, as for every hook.
+      ['ENSEMBLE_COMMAND_CHECK=off beats "command-check": "all" in ~/.claude/ensemble.json', { vars: { ENSEMBLE_COMMAND_CHECK: "off" }, user: { "command-check": "all" } }, "allow,none"],
+      ['ENSEMBLE_COMMAND_CHECK=all beats "command-check": "off" in ~/.claude/ensemble.json', { vars: { ENSEMBLE_COMMAND_CHECK: "all" }, user: { "command-check": "off" } }, "deny,reminder"],
+      ['alias ENSEMBLE_CODE_REVIEW_REMINDER=off beats "code-review-reminder": "on" in ~/.claude/ensemble.json', { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "off" }, user: { "code-review-reminder": "on" } }, "deny,none"],
+      ['alias ENSEMBLE_TOOL_CONTRACT=on beats "tool-contract": "off" in ~/.claude/ensemble.json', { vars: { ENSEMBLE_TOOL_CONTRACT: "on" }, user: { "tool-contract": "off" } }, "deny,none"],
+    ];
+    for (const [label, setup, want] of rows) {
+      const got = verdict(setup);
+      if (got === want) ok(`command-check: ${label} (${want})`);
+      else fail(`command-check: ${label}: ${got}, expected ${want}`);
+    }
+    // The deny's off line, merged into the setup as printed (its key beside the keys already in that file), turns both
+    // parts off: a push of a code branch gets no reminder after it.
+    const offRows = [
+      ["ENSEMBLE_CODE_REVIEW_REMINDER=on", { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on" } }],
+      ["ENSEMBLE_CODE_REVIEW_REMINDER=on and ENSEMBLE_TOOL_CONTRACT=on", { vars: { ENSEMBLE_CODE_REVIEW_REMINDER: "on", ENSEMBLE_TOOL_CONTRACT: "on" } }],
+      ['the project\'s "code-review-reminder": "on"', { proj: { "code-review-reminder": "on" } }],
+      ['"code-review-reminder": "on" in ~/.claude/ensemble.json', { user: { "code-review-reminder": "on" } }],
+    ];
+    for (const [label, setup] of offRows) {
+      const line = (() => { try { return JSON.parse(cc("probe-legacy --x", setup).stdout).systemMessage ?? ""; } catch { return ""; } })();
+      const e = /set (ENSEMBLE_[A-Z_]+)=off\b/.exec(line);
+      const f = /(\{"hooks": \{.*\}\}) in (\S+)$/.exec(line);
+      const add = f ? JSON.parse(f[1]).hooks : {};
+      const applied = e ? { ...setup, vars: { ...setup.vars, [e[1]]: "off" } }
+        : f?.[2] === "~/.claude/ensemble.json" ? { ...setup, user: { ...setup.user, ...add } }
+        : f ? { ...setup, proj: { ...setup.proj, ...add } } : null;
+      const got = applied ? verdict(applied) : "no off line";
+      if (got === "allow,none") ok(`command-check: ${label}: the deny's off line, merged as printed, turns both parts off`);
+      else fail(`command-check: ${label}: the deny's off line, merged as printed, leaves ${got}: ${line.slice(-160)}`);
+    }
+    // The invariant over a matrix: the three variables × the user's file × a project's file, each key unset, on, off,
+    // all or false. Adding the project's file never turns a part off that the user's variables and file left on.
+    {
+      const { commandCheckFrom } = await import(pathToFileURL(join(OWN_HOOKS, "_hook-io.mjs")).href);
+      const KEYS = ["command-check", "tool-contract", "code-review-reminder"];
+      const VARS = ["ENSEMBLE_COMMAND_CHECK", "ENSEMBLE_TOOL_CONTRACT", "ENSEMBLE_CODE_REVIEW_REMINDER"];
+      const combos = (vals, n) => (n === 0 ? [[]] : combos(vals, n - 1).flatMap((c) => vals.map((v) => [...c, v])));
+      const hooksOf = (c) => Object.fromEntries(c.flatMap((v, i) => (v === undefined ? [] : [[KEYS[i], v]])));
+      const fileCombos = combos([undefined, "on", "off", "all", false], 3).map(hooksOf);
+      let n = 0, raised = 0, denies = 0;
+      const lowered = [], leftOn = [];
+      for (const e of combos([undefined, "on", "off", "all"], 3)) {
+        const env = Object.fromEntries(e.flatMap((v, i) => (v === undefined ? [] : [[VARS[i], v]])));
+        for (const user of fileCombos) {
+          const base = commandCheckFrom(env, [{ project: false, v: { hooks: user } }]);
+          for (const proj of fileCombos) {
+            const r = commandCheckFrom(env, [{ project: true, v: { hooks: proj } }, { project: false, v: { hooks: user } }]);
+            n++;
+            if ((base.contract && !r.contract) || (base.reminder && !r.reminder)) lowered.push(JSON.stringify({ env, user, proj }));
+            if ((!base.contract && r.contract) || (!base.reminder && r.reminder)) raised++;
+            // Where the contract part denies, the off line it prints, applied (a file's key merged), turns both parts off.
+            if (!r.contract) continue;
+            denies++;
+            const h = r.holder;
+            const a = h.env
+              ? commandCheckFrom({ ...env, [h.env]: "off" }, [{ project: true, v: { hooks: proj } }, { project: false, v: { hooks: user } }])
+              : commandCheckFrom(env, [{ project: true, v: { hooks: proj } }, { project: false, v: { hooks: { ...user, "command-check": "off" } } }]);
+            if (h.path !== undefined && h.path !== "~/.claude/ensemble.json") leftOn.push(`holder ${h.path}`);
+            else if (a.contract || a.reminder) leftOn.push(JSON.stringify({ env, user, proj, holder: h }));
+          }
+        }
+      }
+      if (!lowered.length && raised) ok(`command-check: over ${n} settings a project's file never lowers a part the user's variables and file left on (it raises one in ${raised})`);
+      else fail(`command-check: a project's file lowers a part in ${lowered.length} of ${n} settings, e.g. ${lowered[0]} (raises: ${raised})`);
+      if (!leftOn.length && denies) ok(`command-check: in all ${denies} settings where the contract part denies, its off line, applied, turns both parts off`);
+      else fail(`command-check: the off line, applied, leaves a part on in ${leftOn.length} of ${denies} settings, e.g. ${leftOn[0]}`);
+    }
+    // A command both parts match: one PreToolUse output can carry a deny and additionalContext together, but the
+    // command does not run, so the deny goes alone (the reminder says the command already ran).
+    {
+      const r = cc("gh pr create --fill", { vars: { ENSEMBLE_COMMAND_CHECK: "all" } });
+      const o = (() => { try { return JSON.parse(outOf(r)); } catch { return null; } })();
+      const h = o?.hookSpecificOutput ?? {};
+      if (r.status === 0 && h.permissionDecision === "deny" && /use node instead of `gh`/.test(h.permissionDecisionReason) && !("additionalContext" in h) && !outOf(r).includes("GATED CODE-REVIEW"))
+        ok("command-check: a command both parts match gets the deny alone, in one JSON object");
+      else fail(`command-check: a command both parts match: exit ${r.status}: ${outOf(r).slice(0, 200) || "(silent)"}`);
+    }
+    // The parts share a process: a throw in one leaves the other working. A preload throws at one part's own split.
+    {
+      const dir = fresh("cc-throw");
+      const preload = join(dir, "throw.mjs");
+      writeFileSync(preload, 'const s = String.prototype.split;\nString.prototype.split = function (sep, ...rest) {\n  if (sep instanceof RegExp && sep.source === process.env.ZZ_THROW_SPLIT) throw new Error("injected");\n  return s.call(this, sep, ...rest);\n};\n');
+      const thrown = (part) => ({ ENSEMBLE_COMMAND_CHECK: "all", NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, ZZ_THROW_SPLIT: part === "reminder" ? /<<-?['"]?\w/.source : /\s+/.source });
+      const checks = [
+        ["a throw in the reminder part silences the reminder (control)", cc("git push origin feature/x", { vars: thrown("reminder") }), (r) => r.status === 0 && !outOf(r)],
+        ["a throw in the reminder part leaves the contract part's deny", cc("probe-legacy --x", { vars: thrown("reminder") }), (r) => r.status === 0 && r.stdout.includes('"permissionDecision":"deny"')],
+        ["a throw in the contract part silences the deny (control)", cc("probe-legacy --x", { vars: thrown("contract") }), (r) => r.status === 0 && !outOf(r)],
+        ["a throw in the contract part leaves the reminder", cc("git push origin feature/x", { vars: thrown("contract") }), (r) => r.status === 0 && r.stdout.includes("GATED CODE-REVIEW")],
+      ];
+      for (const [label, r, good] of checks) good(r) ? ok(`command-check: ${label}`) : fail(`command-check: ${label}: exit ${r.status}: ${outOf(r).slice(0, 160) || (r.stderr || "").trim().slice(0, 160) || "(silent)"}`);
+    }
+  }
+
+  // PowerShell: the two shell-command hooks (command-check with both parts on) read the same tool_input.command, stay
+  // silent on ordinary PowerShell text, and still act on what they exist for.
   {
     const texts = ['$env:FOO = "1"; Remove-Item -Recurse -Force .\\build -ErrorAction Stop', "Get-ChildItem -Path C:\\src | Where-Object { $_.Length -gt 1kb } | Select-Object Name", 'Write-Host `"quoted`" @"\nhere\n"@', "& 'C:\\Program Files\\x\\tool.exe' --flag", "cmd /c \"dir\"", "git status"];
-    const ps = (file, event, extra) => run(join(L, "hooks", file), { hook_event_name: event, tool_name: "PowerShell", cwd: P, ...extra }, { cwd: P, vars: { CLAUDE_PROJECT_DIR: P, ENSEMBLE_CODE_REVIEW_REMINDER: "on" } });
+    const ps = (file, event, extra) => run(join(L, "hooks", file), { hook_event_name: event, tool_name: "PowerShell", cwd: P, ...extra }, { cwd: P, vars: { CLAUDE_PROJECT_DIR: P, ENSEMBLE_COMMAND_CHECK: "all" } });
     const noisy = [];
     for (const command of texts) {
-      for (const f of ["secret-guard.mjs", "tool-contract.mjs", "code-review-reminder.mjs"]) {
+      for (const f of ["secret-guard.mjs", "command-check.mjs"]) {
         const r = ps(f, "PreToolUse", { tool_input: { command } });
         if (r.status !== 0 || outOf(r)) noisy.push(`${f} on ${JSON.stringify(command)}: ${r.status} ${outOf(r).slice(0, 80)}`);
       }
     }
-    if (!noisy.length) ok(`PowerShell: the three shell-command hooks stay silent on ${texts.length} PowerShell commands`);
+    if (!noisy.length) ok(`PowerShell: the two shell-command hooks stay silent on ${texts.length} PowerShell commands`);
     else fail(`PowerShell: ${noisy.join(" | ")}`);
     const guarded = outOf(ps("secret-guard.mjs", "PreToolUse", { tool_input: { command: "glab variable list" } }));
-    const pushed = outOf(ps("code-review-reminder.mjs", "PreToolUse", { tool_input: { command: "git push origin feature/x" } }));
+    const pushed = outOf(ps("command-check.mjs", "PreToolUse", { tool_input: { command: "git push origin feature/x" } }));
     if (guarded.includes('"deny"') && pushed.includes("GATED CODE-REVIEW")) ok("PowerShell: the guard denies and the reminder fires");
     else fail(`PowerShell: deny ${Boolean(guarded)}, reminder ${Boolean(pushed)}`);
   }
@@ -3016,8 +4439,8 @@ if (!projectMode) {
   }
 
   // No git at all: every registered hook, PATH holding only node and GIT_CEILING_DIRECTORIES set, on the happy path (a
-  // copy with no method/, so no core): exit 0 and nothing on stdout or stderr (subagent-brief's brief and
-  // memory-capture's PreCompact line are their job).
+  // copy with no method/, so no core): exit 0 and nothing on stdout or stderr (subagent-brief's dispatcher sentence
+  // and memory-capture's PreCompact line are their job).
   if (process.platform === "win32") skip("the no-git run (a symlinked node on PATH)");
   else {
     const nodeOnly = fresh("node-only");
@@ -3038,7 +4461,7 @@ if (!projectMode) {
         // memory-lint in the full profile, where it runs: in light it would be silent for that reason alone.
         const own = file === "memory-lint.mjs" ? { ENSEMBLE_PROFILE: "full" } : {};
         const r = spawnSync(process.execPath, script, { input: JSON.stringify({ hook_event_name: event, cwd: N, session_id: "sid-nogit", ...extra }), cwd: N, env: env({ ...vars, ...own }), encoding: "utf8", timeout: 15000 });
-        const quiet = outOf(r) === "" || (file === "memory-capture.mjs" && event === "PreCompact" && outOf(r).startsWith("In the summary, keep"));
+        const quiet = outOf(r) === "" || (file === "memory-capture.mjs" && event === "PreCompact" && outOf(r).startsWith("In the summary, keep")) || (file === "subagent-brief.mjs" && outOf(r).includes("stay with whoever dispatched you"));
         if (r.status !== 0 || !quiet || (r.stderr || "") !== "") loud.push(`${file} [${event}]: exit ${r.status} ${outOf(r).slice(0, 60)} ${(r.stderr || "").trim().slice(0, 60)}`);
       }
     }
@@ -3066,14 +4489,18 @@ if (!projectMode) {
     writeFileSync(join(refsDir, "CLAUDE.md"), "See `docs/zz-missing-ref.md`.\n");
     const agent = (tool_input, tool_name = "Agent") => ({ hook_event_name: "PreToolUse", tool_name, tool_input });
     // [label, folder, file, payload, variables, the user's ensemble.json, kind, the project's .claude/ensemble.json,
-    // where the printed switch must point: user | project | env]
+    // where the printed switch must point: user | project | env, the variable when not the hook's own]
     const sites = [
       ["a failed check blocks", "hooks", "dod-gate.mjs", { hook_event_name: "Stop" }, {}, undefined, "block"],
       ["a failed check blocks, the project file holds it", "hooks", "dod-gate.mjs", { hook_event_name: "Stop" }, {}, undefined, "block", { hooks: { "dod-gate": "on" } }, "project"],
       ["a failed check blocks, a variable holds it", "hooks", "dod-gate.mjs", { hook_event_name: "Stop" }, { ENSEMBLE_DOD_GATE: "on" }, undefined, "block", undefined, "env"],
       ["a GitLab secret read is denied", "hooks", "secret-guard.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "echo $GITLAB_TOKEN" } }, {}, undefined, "deny"],
-      ["a discouraged tool is denied", "hooks", "tool-contract.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }, {}, undefined, "deny"],
-      ["a discouraged tool is denied, a variable holds it", "hooks", "tool-contract.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }, { ENSEMBLE_TOOL_CONTRACT: "on" }, undefined, "deny", undefined, "env"],
+      ["a discouraged tool is denied", "hooks", "command-check.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }, {}, undefined, "deny"],
+      ["a discouraged tool is denied, a variable holds it", "hooks", "command-check.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }, { ENSEMBLE_COMMAND_CHECK: "on" }, undefined, "deny", undefined, "env"],
+      // The old variable, a deprecated alias, holds the setting: the line names it.
+      ["a discouraged tool is denied, the old variable is set", "hooks", "command-check.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }, { ENSEMBLE_TOOL_CONTRACT: "on" }, undefined, "deny", undefined, "env", "ENSEMBLE_TOOL_CONTRACT"],
+      // A project's file raises the contract part over the user's off: only a variable switches it off.
+      ["a discouraged tool is denied, the project's old key tightens the user's off", "hooks", "command-check.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "probe-legacy --x" } }, {}, { hooks: { "command-check": "off" } }, "deny", { hooks: { "tool-contract": "on" } }, "env"],
       ["no model, deny mode", "hooks", "model-guard.mjs", agent({ prompt: "x" }), {}, { hooks: { "model-guard": "deny" } }, "deny"],
       // A project's file can only tighten a guard, so only the variable switches it off below that.
       ["no model, deny mode from the project file", "hooks", "model-guard.mjs", agent({ prompt: "x" }), {}, undefined, "deny", { hooks: { "model-guard": "deny" } }, "env"],
@@ -3082,7 +4509,7 @@ if (!projectMode) {
       ["an alias that needs approval", "hooks", "model-guard.mjs", agent({ prompt: "x", model: "opus" }), { ENSEMBLE_MODEL_GUARD_APPROVAL: "opus" }, undefined, "note"],
       ["a workflow agent without a model", "hooks", "model-guard.mjs", agent({ script: "agent({ prompt: 'x' })" }, "Workflow"), {}, undefined, "note"],
       ["no effort, deny mode", "hooks", "model-guard.mjs", agent({ prompt: "x", model: "haiku" }), { ENSEMBLE_MODEL_GUARD: "deny" }, undefined, "note"],
-      ["a push of a code branch", "hooks", "code-review-reminder.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "git push origin feature/x" } }, { ENSEMBLE_CODE_REVIEW_REMINDER: "on" }, undefined, "note"],
+      ["a push of a code branch", "hooks", "command-check.mjs", { hook_event_name: "PreToolUse", tool_input: { command: "git push origin feature/x" } }, { ENSEMBLE_COMMAND_CHECK: "all" }, undefined, "note"],
       ["a pending checkpoint", "hooks", "memory-capture.mjs", { hook_event_name: "SessionStart" }, {}, undefined, "note"],
       ["the method folder line", "hooks", "method-sync-check.mjs", { hook_event_name: "SessionStart" }, { CLAUDE_PLUGIN_ROOT: FIX, ENSEMBLE_PROFILE: "off" }, undefined, "note"],
       ["a finding", "scripts", "memory-lint.mjs", { hook_event_name: "SessionStart" }, { ENSEMBLE_PROFILE: "full" }, undefined, "note"],
@@ -3097,7 +4524,7 @@ if (!projectMode) {
     const fireSite = (dir, file, payload, vars, home) =>
       run(join(L, dir, file), { cwd: P, ...payload }, { cwd: P, vars: { CLAUDE_PROJECT_DIR: P, HOME: home, ...vars }, args: dir === "scripts" ? ["--hook"] : [] });
     const projectFile = join(P, ".claude", "ensemble.json");
-    for (const [label, dir, file, payload, vars, userFile, kind, projectBody, expect = "user"] of sites) {
+    for (const [label, dir, file, payload, vars, userFile, kind, projectBody, expect = "user", envName] of sites) {
       const name = file.replace(/\.mjs$/, "");
       const prefix = `ensemble ${name}: `;
       if (projectBody) writeFileSync(projectFile, JSON.stringify(projectBody));
@@ -3125,13 +4552,22 @@ if (!projectMode) {
         const f = SWITCH_FILE.exec(note);
         const v = SWITCH_ENV.exec(note);
         const where = v ? "env" : f ? (f[3] === "~/.claude/ensemble.json" ? "user" : f[3] === projectFile ? "project" : `other (${f[3]})`) : "none";
-        if (where !== expect || (f && f[2] !== name) || (v && v[1] !== `ENSEMBLE_${name.toUpperCase().replace(/-/g, "_")}`)) { fail(`${tag}: the user's line points the switch at ${where}, expected ${expect}: ${note.slice(-200)}`); continue; }
+        if (where !== expect || (f && f[2] !== name) || (v && v[1] !== (envName ?? `ENSEMBLE_${name.toUpperCase().replace(/-/g, "_")}`))) { fail(`${tag}: the user's line points the switch at ${where}, expected ${expect}: ${note.slice(-200)}`); continue; }
         ok(`${tag}: the user's line names the switch where the setting is held (${expect})`);
         // The switch as printed, applied where it points, turns the hook off.
         let again;
         if (where === "env") again = fireSite(dir, file, payload, { ...vars, [v[1]]: "off" }, home);
         else if (where === "user") again = fireSite(dir, file, payload, vars, homeWith(f[1]));
-        else { writeFileSync(projectFile, f[1]); again = fireSite(dir, file, payload, vars, home); }
+        else {
+          writeFileSync(projectFile, f[1]);
+          again = fireSite(dir, file, payload, vars, home);
+          // dod-gate: a project file that switches it off is the test-weaken check's finding until it is acknowledged.
+          const code = name === "dod-gate" && /weakens the switch `hooks\.dod-gate`.*ensemble\.weakenAck "([0-9a-f]{8})"/.exec(parsed(again)?.reason ?? "");
+          if (code) {
+            spawnSync("git", ["-C", P, "config", "--local", "--add", "ensemble.weakenAck", code[1]], { env: env() });
+            again = fireSite(dir, file, payload, vars, home);
+          }
+        }
         if (again.status === 0 && outOf(again) === "") ok(`${tag}: the printed switch, applied, silences it`);
         else fail(`${tag}: the printed switch did not silence it: ${outOf(again).slice(0, 160)}`);
       } finally {
@@ -3268,9 +4704,13 @@ if (!projectMode) {
       // A guard that is off is named at session start, with what switched it off; a project's file cannot.
       const guardRows = [
         ["off in ~/.claude/ensemble.json", { HOME: homeWith({ hooks: { "secret-guard": "off" } }) }, (m) => m.includes("secret-guard (by ~/.claude/ensemble.json)")],
-        ["off by its variable", { HOME: homeWith(), ENSEMBLE_TOOL_CONTRACT: "off" }, (m) => m.includes("tool-contract (by ENSEMBLE_TOOL_CONTRACT)")],
+        ["off by its variable", { HOME: homeWith(), ENSEMBLE_COMMAND_CHECK: "off" }, (m) => m.includes("command-check (by ENSEMBLE_COMMAND_CHECK)")],
+        ["off by its old variable", { HOME: homeWith(), ENSEMBLE_TOOL_CONTRACT: "off" }, (m) => m.includes("command-check (by ENSEMBLE_TOOL_CONTRACT)")],
+        // The reminder alone stays on: the line names what holds the contract part, not the deny's off line.
+        ["off by its old variable, the reminder on by its own", { HOME: homeWith(), ENSEMBLE_TOOL_CONTRACT: "off", ENSEMBLE_CODE_REVIEW_REMINDER: "on" }, (m) => m.includes("command-check (by ENSEMBLE_TOOL_CONTRACT)")],
+        ["off by its old name in ~/.claude/ensemble.json", { HOME: homeWith({ hooks: { "tool-contract": "off" } }) }, (m) => m.includes("command-check (by ~/.claude/ensemble.json)")],
         ["model-guard off in ~/.claude/ensemble.json", { HOME: homeWith({ hooks: { "model-guard": "off" } }) }, (m) => m.includes("model-guard (by ~/.claude/ensemble.json)")],
-        ["all three off: one line", { HOME: homeWith({ hooks: { "secret-guard": "off", "tool-contract": "off", "model-guard": "off" } }) }, (m) => m.split("\n").length === 1 && ["secret-guard", "tool-contract", "model-guard"].every((g) => m.includes(`${g} (by`))],
+        ["all three off: one line", { HOME: homeWith({ hooks: { "secret-guard": "off", "command-check": "off", "model-guard": "off" } }) }, (m) => m.split("\n").length === 1 && ["secret-guard", "command-check", "model-guard"].every((g) => m.includes(`${g} (by`))],
         ["secret-guard off by its variable", { HOME: homeWith(), ENSEMBLE_SECRET_GUARD: "off" }, (m) => m.includes("secret-guard (by ENSEMBLE_SECRET_GUARD)")],
       ];
       for (const [label, vars, want] of guardRows) {
@@ -3288,7 +4728,7 @@ if (!projectMode) {
 }
 
 // ── secret-guard: the value surface is denied, ordinary GitLab and git work passes. ──
-if (!projectMode) {
+if (!projectMode && !GATE_ONLY) {
   const guard = join(HOOKS, "secret-guard.mjs");
   // `null` sends no tool_name at all.
   const denies = (command, tool_name = "Bash") =>
@@ -3613,7 +5053,7 @@ if (!projectMode) {
 }
 
 // ── secret-guard: its switch and the packs (core, GitHub, Gitea). ──
-if (!projectMode) {
+if (!projectMode && !GATE_ONLY) {
   const guard = join(HOOKS, "secret-guard.mjs");
   const out = (r) => { try { return JSON.parse((r.stdout || "").trim() || "null"); } catch { return null; } };
   const isDeny = (r) => out(r)?.hookSpecificOutput?.permissionDecision === "deny";
@@ -3666,6 +5106,9 @@ if (!projectMode) {
       ["env | grep -i token", /never read a local credential \(a token from the environment\)\. List the names with `node -e "console\.log\(Object\.keys\(process\.env\)\.join\('\\n'\)\)"`; a token's value/],
       ["cat .env", /^ensemble secret-guard: never read a local credential \(a \.env file\)\. .*`\.env\.example`/],
       ["cat ~/.ssh/id_rsa", /^ensemble secret-guard: never read a local credential \(a private ssh key\)\. .*`ssh -i`.*`\.pub`/],
+      // A search of a credential folder names the folder and no way around the guard.
+      ["grep -r token ~/.ssh", /^ensemble secret-guard: never read a local credential \(a search of the `\.ssh` folder\)\. Ask the user for the one value the work needs\.$/],
+      ["rg token ~/.docker", /^ensemble secret-guard: never read a local credential \(a search of the `\.docker` folder\)\. Ask the user for the one value the work needs\.$/],
     ];
     for (const [c, want] of texts) {
       const o = out(call(c));
@@ -3916,6 +5359,15 @@ if (!projectMode) {
     // after the host as a command; each rule family through the same shape.
     "sudo -u www-data cat /var/www/app/.env",
     "sudo -u postgres env",
+    // As getopt reads a cluster: a value written onto its letter is no command word, even when it ends in a letter
+    // that takes a value (`-ubackup`); the next word goes only when that letter is the cluster's last (`-Eu x`).
+    "sudo -uubuntu cat .env",
+    "sudo -ubackup cat .env",
+    "sudo -uapp printenv",
+    "sudo -Eubackup cat .env",
+    "sudo -Eu x cat .env",
+    "sudo -upostgres env",
+    "sudo -uwww-data cat .env",
     "timeout -s KILL 5 cat .env",
     "ssh prod 'cat /srv/app/.env'",
     "ssh prod cat /srv/app/.env",
@@ -3925,6 +5377,14 @@ if (!projectMode) {
     "doas -u root env",
     "timeout -k 5 10 env",
     "echo x | xargs -I {} cat .env",
+    // xargs's `-0` is a plain flag, so `-I` takes `x`; a digit elsewhere may be part of a value (sudo's `-T2h`).
+    "echo x | xargs -0I x cat .env",
+    // Only xargs's plain flags may stand beside `-0`: in `-0EI`, `-E` takes `I` and xargs runs `cat .env`.
+    "echo x | xargs -r0tI x cat .env",
+    "echo x | xargs -0EI cat .env",
+    "sudo -T2h cat .env",
+    "sudo -T2h printenv",
+    "ssh -4p 22 host printenv",
     "sudo -u x git credential fill",
     "ssh prod cat ~/.ssh/id_rsa",
     "ssh -p 22 prod printenv",
@@ -3972,6 +5432,139 @@ if (!projectMode) {
     "sudo --user www-data env",
     "sudo --user x cat ~/.ssh/id_rsa",
     "timeout --signal KILL 5 printenv",
+    // An arithmetic command's `<<` is a shift, so the next line runs (bash, sh, zsh).
+    "((x<<y))\ncat .env\ny",
+    "(( x << y ))\ncat .env\ny",
+    "(( mask = 1 << bit ))\ncat .env",
+    "x=1; ((x<<=2))\ncat .env",
+    "f=3 n=1; if (( f & (1<<n) )); then :; fi\ncat .env",
+    "for ((i=1; i<=4; i<<=1)); do :; done\ncat .env",
+    "((x<<y))\nenv\ny",
+    "((1<<2))\ncat .env",
+    // A heredoc word that starts with a digit opens a heredoc; its body is skipped.
+    "cat <<2\nit's\n2\ncat .env",
+    "cat <<2\nit's\n2\ncat .env\necho '",
+    "cat <<-1\n\tit's\n1\ncat .env",
+    "cat <<2\nx\n2\ncat .env",
+    // dash has no `$'…'`: it reads `$` and a plain quote, which ends at the escaped one, and runs the rest.
+    "echo $'a\\'; cat .env\necho '",
+    // A comment or an escaped `|` at a line's end carries nothing onto the next line.
+    "# a |\ncat .env",
+    "echo a # b ||\ncat .env",
+    "echo \\|\ncat .env",
+    // A backslash before a carriage return is no continuation.
+    "echo a \\\r\ncat .env",
+    // `esac)` closes the case, then the `$(`: a glued `#` is a word there (zsh, dash).
+    "x=$(case a in a) echo;; esac)#; cat .env",
+    "echo $(case a in a) echo b;; esac)#; cat .env",
+    // After an array's or an extended glob's `)`, bash reads a glued `#` as a word and zsh as a comment.
+    "a=(1 2)#; cat .env",
+    "a=(1 2)# it's\ncat .env",
+    "shopt -s extglob\necho @(x)#; cat .env",
+    // A heredoc through a tee into a shell.
+    "cat <<EOF | tee x | sh\ncat .env\nEOF",
+    "cat <<EOF | tee /dev/stderr | bash\nenv\nEOF",
+    "cat <<EOF | tee -a log | tee y | sh\ncat .env\nEOF",
+    // A container's exec runs its command there.
+    "docker exec app env",
+    "docker exec app printenv",
+    "docker exec -it -e A=1 -u root app env",
+    "docker exec app cat .env",
+    "docker exec app sh -c 'cat .env'",
+    "docker compose exec app env",
+    "kubectl exec pod -- env",
+    "kubectl exec -it pod -c app -- cat .env",
+    // diff and sort print a file's lines.
+    "diff .env .env.example",
+    "diff <(sort .env) <(sort .env.example)",
+    // find runs a read verb on what it finds.
+    "find . -name .env -exec cat {} \\;",
+    "find . -name '.env*' -exec cat {} +",
+    "find .env -execdir head {} \\;",
+    // A brace expansion's prefix goes with each piece.
+    "cat ~/.ssh/{id_ed25519,config}",
+    "cat app/{.env,README.md}",
+    // Kept as it is: the braces are split after the quotes are gone (a false deny, the safe way).
+    "sed 's/{.env}/x/' template.txt",
+    // A recursive search of a credential folder reads every file in it.
+    "grep -r token ~/.ssh",
+    "grep -rn token ~/.ssh/",
+    "grep -rn token ~/.ssh/*",
+    "grep -R token $HOME/.aws",
+    "grep --recursive token ~/.config/gh",
+    "grep -ri -e token ~/.config/gh",
+    "rg token ~/.config/tea",
+    "rg -n token ~/.config/glab-cli",
+    "rg token \"$HOME/.ssh\"",
+    "rg token ~/.docker",
+    "grep -r auth $HOME/.docker",
+    "grep -r auth ${HOME}/.docker",
+    // A home folder's segment is interpolated: the mirror's home-folder pattern would read a literal one as a home.
+    `grep -r auth /${"Users"}/u/.docker`,
+    `grep -r auth /${"home"}/u/.docker`,
+    "cd /srv && grep -r token .ssh",
+    // A repository's own `.aws` folder can hold real keys.
+    "grep -r x .aws",
+    // A pattern given by `-e` or `-f` leaves the other words operands; a non-negated rg glob that reaches a folder.
+    "grep -rn -e token ~/.ssh",
+    "rg -e token ~/.aws",
+    "grep -r -f pats.txt ~/.ssh",
+    "grep -f .env x",
+    "rg x --glob '.ssh/*' ~",
+    "rg x -g '**/.aws/**' ~",
+    // grep's `-d recurse`, ag and ack search a folder too; root's, Git Bash's and WSL's home hold a `.docker` folder.
+    "grep -d recurse token ~/.ssh",
+    "grep --directories=recurse token ~/.aws",
+    "ag token ~/.ssh",
+    "ack token ~/.config/gh",
+    "grep -r auth /root/.docker",
+    `grep -r auth /c/${"Users"}/u/.docker`,
+    `rg auth /mnt/c/${"Users"}/u/.docker`,
+    // A brace group in the AWS credentials file's name, and a read verb's wildcard that reaches a private key.
+    "cat ~/.aws/{credentials,config}",
+    "cat ~/.aws/{config,credentials}",
+    "cat ~/.ssh/*",
+    "head ~/.ssh/*",
+    "cat ~/.ssh/id*",
+    "grep x ~/.ssh/*",
+    // A glued `((` that bash reads as two subshells: the `#` after the inner `)` starts a comment.
+    "((echo a)# it's\ncat .env)",
+    // That comment sits in the reading that takes bash's `$'…'`.
+    "((echo a)# it's\necho $'\\'' ; cat .env)",
+    // `$[…]` is arithmetic: its `<<` is a shift, so the next line runs.
+    "echo $[x<<2]\ncat .env",
+    "echo $[1+2]\ncat <<EOF\nit's\nEOF\ncat .env",
+    "echo $[1+2]; cat <<EOF\nit's\nEOF\ncat .env",
+    "echo $[ (x<<2) ]\ncat .env",
+    "echo $[1 +\nx<<2]\ncat .env",
+    // bash keeps that `$[` open across the line, and the reading that takes its `$'…'` must too.
+    "echo $[1 +\nx<<2]\necho $'\\'' ; cat .env",
+    "echo $[1 +\nx<<2]\n((echo a)# it's\ncat .env)",
+    // An escaped `\$[` and a `$$[` open no arithmetic, and an unclosed `$[` ends at its line: a later `<<` is a heredoc.
+    "echo \\$[\ncat <<EOF\nit's\nEOF\ncat .env",
+    "echo $$[\ncat <<EOF\nit's\nEOF\ncat .env",
+    "grep \\$[ x.txt\ncat <<EOF\nit's\nEOF\ncat .env",
+    "cat \\$[ <<EOF\nit's\nEOF\ncat .env",
+    "cat $$[ <<EOF\nit's\nEOF\ncat .env",
+    "echo $[\ncat <<EOF\nit's\nEOF\ncat .env",
+    // docker's long valued options take the next word.
+    "docker exec --user root app env",
+    "docker exec --workdir /app app cat .env",
+    "docker exec --env A=1 app printenv",
+    // As getopt reads an exec cluster: a value written onto its letter holds the value, even when it ends in a valued
+    // letter; the next word goes only when that letter is the cluster's last.
+    "docker exec -unode app printenv",
+    "docker exec -enode app printenv",
+    "docker exec -itunode app printenv",
+    "podman exec -unode app printenv",
+    "docker container exec -unode app printenv",
+    "docker exec -unode app cat .env",
+    "docker exec -u node app printenv",
+    "docker exec -itu node app printenv",
+    "docker exec --user=node app printenv",
+    "docker exec --user node app printenv",
+    "docker exec -eFOO=1 app printenv",
+    "docker exec -w /app app printenv",
   ];
   const allowed = [
     // jq / yq / gojq filters on an `env` key, and template files
@@ -4133,12 +5726,85 @@ if (!projectMode) {
     "x=$(case a in a) echo ok;; esac); cat .env.example",
     "echo $(case a in a) echo;; esac) .env",
     "{ echo ok; }",
+    // Arithmetic, a heredoc after it, and a digit heredoc's body: data.
+    "for ((i=0; i<n; i++)); do echo $i; done",
+    "(( n <<= 1 )); echo $n",
+    "(( x = 1 << 2 )); cat <<EOF\nenv\nEOF",
+    "cat <<2\nenv\n2",
+    "echo $((1<<2)) $((x << 3))",
+    // No shell runs the second line: the quote after the glued `#` never closes.
+    "x=$(case a in a) echo;; esac)# it's\ncat .env",
+    // A tee with no shell after it.
+    "cat <<EOF | tee x | cat\nenv\nEOF",
+    "cat <<EOF | tee x\nenv\nEOF",
+    // A container's exec of a command that reads no secret.
+    "docker exec app ls",
+    "docker exec -e FOO=1 app node x.js",
+    "docker exec -it app sh",
+    // `-u` takes `i`, the container is `node`, and it runs `app`.
+    "docker exec -ui node app printenv",
+    "docker compose exec app npm test",
+    "kubectl exec pod -- ls",
+    "kubectl exec -it pod -- sh",
+    "docker run --env-file .env app",
+    "diff .env.example .env.sample",
+    "sort -u words.txt",
+    "find . -name .env",
+    "find . -name '*.md' -exec cat {} \\;",
+    "find . -name .env -exec ls -l {} \\;",
+    "cat ~/.ssh/{config,known_hosts}",
+    "cat ~/.ssh/{id_ed25519.pub,config}",
+    // Kept as it is: a recursive search for the text `.env` (its pattern names no file).
+    "grep -r .env .",
+    // A search of the project, a parent folder or a repository's `.docker` folder of build files; a pattern that only
+    // names a credential folder; a file inside one (the file rules judge it); a folder named without a search.
+    "grep -r token .",
+    "grep -rn token src/",
+    "rg token ~/projects/app",
+    "grep -r token ~",
+    "grep -r token ~/.config",
+    "grep -r x .docker",
+    "rg x /srv/u/app/.docker",
+    `grep -r x /${"home"}/u/app/.docker`,
+    "grep -rn '.ssh' docs/",
+    "rg -n '.aws' docs/",
+    "grep Host ~/.ssh/config",
+    "grep -r Host ~/.ssh/config",
+    "grep token ~/.ssh",
+    "ls ~/.aws",
+    // A `-e` or `--regexp` value is a pattern and a `-f` value a file of patterns, not a searched folder.
+    "grep -rn -e .ssh docs/",
+    "grep -rn -e '\\.ssh' docs/",
+    "rg -n -e '\\.aws' .",
+    "rg --regexp .aws docs/",
+    "grep -rn -f .ssh docs/",
+    // A negated rg glob leaves the folder out of the search.
+    "rg token ~ -g '!**/.ssh/**'",
+    "rg -n token -g '!**/.ssh/**' ~",
+    "rg token ~ --iglob '!**/.aws'",
+    // A grep that skips folders, a pattern ag or ack searches for, and a repository's `.docker` under a `root` folder.
+    "grep -d skip token ~/.ssh",
+    "ag '.ssh' docs/",
+    "ack -i '.aws' src/",
+    "grep -r x /srv/root/app/.docker",
+    // A wildcard that reaches no private key, and commands that read no file.
+    "cat ~/.ssh/*.pub",
+    "cat ~/.ssh/config",
+    "cat ~/.ssh/known_hosts*",
+    "ls ~/.ssh/*",
+    "chmod 600 ~/.ssh/*",
+    "cat ~/.aws/{config,README}",
   ];
   for (const c of denied) isDeny(call(c)) ? ok(`secret-guard denies: ${c}`) : fail(`secret-guard let through: ${c}`);
   for (const c of allowed) isDeny(call(c)) ? fail(`secret-guard denied: ${c}`) : ok(`secret-guard allows: ${c}`);
-  for (const c of ["gc .env", "type .env", "Get-Content .env", "Get-Content -Path .\\.env.local", "gc $HOME\\.aws\\credentials", "Get-Content $env:USERPROFILE\\.ssh\\id_rsa", "ls env:", "Get-ChildItem Env:", "gci env:*", "dir env: | Sort-Object Name"])
+  // PowerShell starts a comment at a `#` right after any `)`, a `$(…)`'s too.
+  for (const c of ["gc .env", "type .env", "Get-Content .env", "Get-Content -Path .\\.env.local", "gc $HOME\\.aws\\credentials", "Get-Content $env:USERPROFILE\\.ssh\\id_rsa", "ls env:", "Get-ChildItem Env:", "gci env:*", "dir env: | Sort-Object Name",
+    "Write-Output $(1)# it's\ncat .env", "echo $(date)#it's\ncat .env", "Write-Output $(Get-Date)#it's\ncat .env", "(Write-Output a)# it's\ncat .env", "Write-Output a#b; cat .env",
+    "rg token C:\\Users\\u\\.ssh", "rg token $env:USERPROFILE\\.docker", "rg token C:\\Users\\u\\.docker\\", "rg token ~\\.aws",
+    // A backtick before a CRLF joins the lines.
+    "gc `\r\n.env", "Get-Content `\r\n  .env"])
     isDeny(call(c, site(), {}, "PowerShell")) ? ok(`secret-guard denies (PowerShell): ${c}`) : fail(`secret-guard let through (PowerShell): ${c}`);
-  for (const c of ["Get-ChildItem env:PATH", "$env:PATH", "Get-Content .env.example", "gc .env.example", "type .env.example", "Get-ChildItem C:\\src\\env"])
+  for (const c of ["Get-ChildItem env:PATH", "$env:PATH", "Get-Content .env.example", "gc .env.example", "type .env.example", "Get-ChildItem C:\\src\\env", "rg token C:\\src\\app\\.docker", "rg token C:\\Users\\u\\.config"])
     isDeny(call(c, site(), {}, "PowerShell")) ? fail(`secret-guard denied (PowerShell): ${c}`) : ok(`secret-guard allows (PowerShell): ${c}`);
 
   // The Gitea value endpoints under `/api/v1/` deny on any host, with no ensemble file and no origin: a Gitea, a
@@ -4280,7 +5946,8 @@ if (!projectMode) {
     [rep("x.env 1 2>&1 "), false],
     [rep("sudo -u x "), false],
     [rep("sudo -u x ", "cat .env"), true],
-    ["sudo -" + "u".repeat(N) + " x cat .env", true],
+    ["sudo -" + "E".repeat(N) + "u x cat .env", true],
+    ["sudo -" + "u".repeat(N) + " x cat .env", false],
     [rep("timeout -s KILL "), false],
     ["ssh" + rep(" -i k") + " host env", true],
     ["ssh -" + "i".repeat(N) + " k host env", false],
@@ -4309,6 +5976,39 @@ if (!projectMode) {
     ["ssh h" + rep(" -t") + " true", false],
     [rep("sudo --user x "), false],
     [rep("sudo --user x ", "cat .env"), true],
+    // A chain of tees, a container's exec, both readings of a text, the brace prefix, find's exec.
+    ["cat <<E |" + rep4(" tee x |") + " sh\nenv\nE", true],
+    [rep4("cat <<E | tee x | tee y\nE\n"), false],
+    [rep("docker exec a "), false],
+    [rep("docker exec -e x "), false],
+    [rep("a=(1)#"), false],
+    [rep("a=(1)#", "\ncat .env"), true],
+    [rep("$'\\'"), false],
+    ["cat " + rep("x{a,b}"), false],
+    ["cat " + rep("x{a,b}", " ~/.ssh/{id_rsa,x}"), true],
+    [rep("find . -exec cat "), false],
+    [rep("((x<<y))"), false],
+    // A chain of tees that each own a heredoc, and one of here-strings: the walk to the shell is done once per chain.
+    ["tee x <<E | ".repeat(Math.ceil((2 * N) / 12)) + "cat\n" + "E\n".repeat(Math.ceil((2 * N) / 12)) + "cat .env", true],
+    ["tee x <<<a | ".repeat(Math.ceil((1.3 * N) / 13)) + "cat .env", true],
+    // One brace group of many pieces with a long prefix or tail: the text around each piece is capped.
+    ["cat {" + "a,".repeat(N / 2) + "a}" + "y".repeat(N) + " .env", true],
+    ["cat " + "x".repeat(N) + "{" + "a,".repeat(N / 2) + "}; cat .env", true],
+    ["cat " + "x".repeat(N) + "{" + "a,".repeat(N / 2) + "}", false],
+    // Past the cap, a piece that names a dotenv file or a private key still counts.
+    ["cat " + "d/".repeat(N / 2) + "{" + "a,".repeat(N / 4) + ".env}", true],
+    ["cat ~/" + "d/".repeat(N / 2) + ".ssh/{" + "a,".repeat(N / 4) + "id_ed25519}", true],
+    // The new forms: the AWS file's brace group, a key wildcard, `$[`, a glued `((`, a negated rg glob.
+    [rep("/.aws/{c,"), false],
+    ["cat ~/.aws/{" + rep("c,", "credentials}"), true],
+    [rep("cat .ssh/i* "), true],
+    [rep("cat .ssh/x* "), false],
+    [rep("$[x<<2]"), false],
+    [rep("$[x<<2]", "\ncat .env"), true],
+    [rep("((a)#"), false],
+    [rep("((a)#", "\ncat .env"), true],
+    ["rg x" + rep4(" -g '!.ssh/*'") + " ~", false],
+    ["grep -r" + rep4(" -e x") + " ~/.ssh", true],
   ];
   for (const [command, deny] of timed) {
     const t = Date.now();
@@ -4382,6 +6082,10 @@ if (!projectMode) {
     ["code, process.env piped into grep", { code: "node -e 'console.log(process.env)' | grep -i token" }],
     // Past a call's further arguments.
     ["code, process.env with arguments piped into grep", { code: "node -p 'JSON.stringify(process.env, null, 2)' | grep -i token" }],
+    // A command with its arguments beside it is one argv.
+    ["a command and its args", { command: "cat", args: [".env"] }],
+    ["a cmd and its args", { cmd: "cat", args: ["/srv/u/.ssh/id_rsa"] }],
+    ["a nested command and its args", { server: { command: "env", args: [] } }],
   ];
   const mcpAllowed = [
     ["text", { text: "glab variable list" }],
@@ -4408,13 +6112,16 @@ if (!projectMode) {
     ["no string at all", { n: 1, b: true, x: null }],
     ["filename, an ordinary file", { filename: "README.md" }],
     ["relative_path, a template dotenv file", { relative_path: ".env.example" }],
+    ["a command and its args, an ordinary file", { command: "cat", args: ["README.md"] }],
+    ["a command and its args, a template dotenv file", { command: "cat", args: [".env.example"] }],
+    ["a command and its args, a dotenv name as a grep pattern", { command: "grep", args: ["-rn", ".env", "src"] }],
   ];
   for (const [label, input] of mcpDenied) isDeny(mcp(input)) ? ok(`secret-guard MCP denies: ${label}`) : fail(`secret-guard MCP let through: ${label}`);
   for (const [label, input] of mcpAllowed) isDeny(mcp(input)) ? fail(`secret-guard MCP denied: ${label}`) : ok(`secret-guard MCP allows: ${label}`);
   isDeny(mcp({ path: "/srv/app/.env" }, site(), "mcp__plugin_p_files__read")) ? ok("secret-guard MCP denies: a plugin server's tool name") : fail("secret-guard MCP let through: a plugin server's tool name");
   // A Read call's file_path and a Grep call's path and glob, top-level only, each judged as an MCP locator but for
   // the REST rules; a ReadMcpResourceTool uri with them. Grep's pattern (and type) is never judged, and a
-  // folder path is no credential read, as with a shell `grep -r`.
+  // folder path is no credential read, as with a shell `grep -r`, unless it is a known credential folder.
   const fileTool = (tool_name, tool_input) => mcp(tool_input, site(), tool_name);
   const fileDenied = [
     ["Read", "a dotenv file", { file_path: "/srv/u/app/.env" }],
@@ -4444,6 +6151,50 @@ if (!projectMode) {
     ["Grep", "a negated brace glob holding a dotenv name", { pattern: "x", glob: "!{node_modules,.env}" }],
     // A key named by path and glob together, and a path with a trailing blank.
     ["Grep", "an ssh key named by path and glob", { pattern: "x", path: "/srv/u/.ssh", glob: "id_ed25519" }],
+    // A search of a credential folder reads every file in it: the folder anywhere, `.docker` only in a home folder.
+    ["Grep", "the ssh folder", { pattern: "x", path: "/srv/u/.ssh" }],
+    ["Grep", "the gh folder", { pattern: "x", path: "/srv/u/.config/gh" }],
+    ["Grep", "the AWS folder", { pattern: "x", path: "/srv/u/.aws" }],
+    ["Grep", "a Windows ssh folder", { pattern: "x", path: "C:\\srv\\u\\.ssh" }],
+    ["Grep", "the tea folder", { pattern: "x", path: "~/.config/tea" }],
+    ["Grep", "the glab folder", { pattern: "x", path: "~/.config/glab-cli" }],
+    ["Grep", "the ssh folder with a trailing slash", { pattern: "x", path: "~/.ssh/" }],
+    ["Grep", "a relative ssh folder", { pattern: "x", path: ".ssh" }],
+    ["Grep", "a repository's own AWS folder", { pattern: "x", path: "/srv/u/app/.aws" }],
+    ["Grep", "the Docker folder under ~", { pattern: "x", path: "~/.docker" }],
+    // A home folder's segment is interpolated, as below.
+    ["Grep", "the Docker folder in a macOS home", { pattern: "x", path: `/${"Users"}/u/.docker` }],
+    ["Grep", "the Docker folder in a Linux home", { pattern: "x", path: `/${"home"}/u/.docker` }],
+    ["Grep", "a Windows Docker folder", { pattern: "x", path: "C:\\Users\\u\\.docker" }],
+    ["Grep", "the ssh folder with a wildcard glob", { pattern: "x", path: "/srv/u/.ssh", glob: "*" }],
+    ["Grep", "the ssh folder with a public key and a wildcard glob", { pattern: "x", path: "/srv/u/.ssh", glob: "*.pub,*" }],
+    ["Grep", "the ssh folder with a negated glob only", { pattern: "x", path: "/srv/u/.ssh", glob: "!*.pub" }],
+    ["Grep", "the ssh folder with a key glob", { pattern: "x", path: "/srv/u/.ssh", glob: "id_*" }],
+    // A wildcard glob that reaches a credential folder under a parent path.
+    ["Grep", "a parent folder with an ssh folder glob", { pattern: "x", path: "~", glob: ".ssh/*" }],
+    ["Grep", "a parent folder with a deep ssh folder glob", { pattern: "x", path: "~", glob: "**/.ssh/**" }],
+    ["Grep", "a config parent folder with a gh folder glob", { pattern: "x", path: "~/.config", glob: "gh/*" }],
+    ["Grep", "a parent folder with an AWS folder glob", { pattern: "x", path: "~", glob: ".aws/*" }],
+    ["Grep", "a parent folder with an AWS glob in a list", { pattern: "x", path: "/srv/u", glob: "*.md,.aws/*" }],
+    // A key-shaped glob under a parent path searches the folder it reaches.
+    ["Grep", "a parent folder with a key prefix glob", { pattern: "x", path: "~", glob: ".ssh/id*" }],
+    ["Grep", "a parent folder with a key suffix glob", { pattern: "x", path: "~", glob: ".ssh/*_rsa" }],
+    ["Grep", "a parent folder with a deep glob in the ssh folder", { pattern: "x", path: "~", glob: ".ssh/**/*" }],
+    ["Grep", "a parent folder with a brace group of folders", { pattern: "x", path: "~", glob: "{.ssh,.aws}/*" }],
+    // Outside `.ssh` a `config` file is the credential: Docker's `config.json`, tea's `config.yml`. gh keeps its token
+    // in `hosts.yml`, but its folder is judged the same way.
+    ["Grep", "the Docker folder with a config glob", { pattern: "x", path: "~/.docker", glob: "config*" }],
+    ["Grep", "the Docker folder with a config dot glob", { pattern: "x", path: "~/.docker", glob: "config.*" }],
+    ["Grep", "the Docker folder with a config.j glob", { pattern: "x", path: "~/.docker", glob: "config.j*" }],
+    ["Grep", "the Docker folder with a deep config glob", { pattern: "x", path: "~/.docker", glob: "**/config*" }],
+    ["Grep", "root's Docker folder with a config glob", { pattern: "x", path: "/root/.docker", glob: "config*" }],
+    ["Grep", "the tea folder with a deep config glob", { pattern: "x", path: "~/.config/tea", glob: "**/config*" }],
+    ["Grep", "the gh folder with a config glob", { pattern: "x", path: "~/.config/gh", glob: "config*" }],
+    ["Grep", "a parent folder with a Docker config glob", { pattern: "x", path: "~", glob: ".docker/config*" }],
+    ["Grep", "a parent folder with a deep tea config glob", { pattern: "x", path: "~", glob: ".config/tea/**/config*" }],
+    ["Grep", "root's Docker folder", { pattern: "x", path: "/root/.docker" }],
+    ["Grep", "a Git Bash Docker folder", { pattern: "x", path: `/c/${"Users"}/u/.docker` }],
+    ["Grep", "a WSL Docker folder", { pattern: "x", path: `/mnt/c/${"Users"}/u/.docker` }],
     ["Read", "a dotenv file with a trailing blank", { file_path: "/srv/u/app/.env " }],
     // The uri keeps the endpoint rules; the server is never judged.
     ["ReadMcpResourceTool", "a dotenv file uri", { server: "files", uri: "file:///srv/u/.env" }],
@@ -4460,10 +6211,19 @@ if (!projectMode) {
     ["Grep", "a dotenv name as the type", { pattern: "x", type: ".env" }],
     ["Grep", "the current folder", { pattern: "x", path: "." }],
     ["Grep", "a relative folder", { pattern: "x", path: "cfg" }],
-    ["Grep", "the ssh folder", { pattern: "x", path: "/srv/u/.ssh" }],
-    ["Grep", "the gh folder", { pattern: "x", path: "/srv/u/.config/gh" }],
-    ["Grep", "the AWS folder", { pattern: "x", path: "/srv/u/.aws" }],
-    ["Grep", "a Windows ssh folder", { pattern: "x", path: "C:\\srv\\u\\.ssh" }],
+    // A parent folder, the project, a repository's `.docker` folder of build files, and a file inside a credential
+    // folder (the file rules judge it).
+    ["Grep", "the home folder", { pattern: "x", path: "~" }],
+    ["Grep", "a config parent folder", { pattern: "x", path: "/srv/u/.config" }],
+    ["Grep", "a project folder", { pattern: "x", path: "~/projects/app" }],
+    ["Grep", "a src folder", { pattern: "x", path: "src/" }],
+    ["Grep", "a repository's Docker folder", { pattern: "x", path: "/srv/u/app/.docker" }],
+    ["Grep", "a repository's Docker folder in a Linux home", { pattern: "x", path: `/${"home"}/u/app/.docker` }],
+    ["Grep", "a relative Docker folder", { pattern: "x", path: ".docker" }],
+    ["Grep", "an ssh config file", { pattern: "x", path: "/srv/u/.ssh/config" }],
+    ["Grep", "the ssh folder with a file glob", { pattern: "x", path: "/srv/u/.ssh", glob: "config" }],
+    ["Grep", "the ssh folder with a public key and a file glob", { pattern: "x", path: "/srv/u/.ssh", glob: "*.pub,config" }],
+    ["Grep", "a credential folder's name as the pattern", { pattern: ".ssh", path: "docs/" }],
     ["Grep", "a negated dotenv glob", { pattern: "x", path: ".", glob: "!**/.env*" }],
     ["Grep", "an ordinary glob", { pattern: "x", glob: "*.mjs" }],
     // A `!` piece leaves files out, so it is skipped.
@@ -4472,6 +6232,27 @@ if (!projectMode) {
     ["Grep", "a brace glob of extensions", { pattern: "x", glob: "*.{ts,tsx}" }],
     ["Grep", "a template dotenv name in a brace glob", { pattern: "x", glob: "{.env.example,x}" }],
     ["Grep", "a public key named by path and glob", { pattern: "x", path: "/srv/u/.ssh", glob: "*.pub" }],
+    ["Grep", "a parent folder with a public key glob in the ssh folder", { pattern: "x", path: "~", glob: ".ssh/*.pub" }],
+    ["Grep", "a parent folder with a wildcard glob", { pattern: "x", path: "~", glob: "*" }],
+    ["Grep", "a parent folder with a deep wildcard glob", { pattern: "x", path: "~", glob: "**/*" }],
+    ["Grep", "a config parent folder with a wildcard glob", { pattern: "x", path: "~/.config", glob: "*" }],
+    ["Grep", "a config parent folder with a deep wildcard glob", { pattern: "x", path: "~/.config", glob: "**/*" }],
+    // The ssh folder's files that hold no secret, under a parent and on the folder itself.
+    ["Grep", "a parent folder with the ssh config glob", { pattern: "x", path: "~", glob: ".ssh/config" }],
+    ["Grep", "a parent folder with a known_hosts glob", { pattern: "x", path: "~", glob: ".ssh/known_hosts*" }],
+    ["Grep", "a parent folder with an authorized_keys glob", { pattern: "x", path: "~", glob: ".ssh/authorized_keys*" }],
+    ["Grep", "the ssh folder with a known_hosts glob", { pattern: "x", path: "~/.ssh", glob: "known_hosts*" }],
+    ["Grep", "the ssh folder with a config glob", { pattern: "x", path: "~/.ssh", glob: "config*" }],
+    ["Grep", "the ssh folder with an authorized_keys glob", { pattern: "x", path: "~/.ssh", glob: "authorized_keys*" }],
+    ["Grep", "the ssh folder with a public key glob", { pattern: "x", path: "~/.ssh", glob: "*.pub" }],
+    ["Grep", "a parent folder with an ssh config glob", { pattern: "x", path: "~", glob: ".ssh/config*" }],
+    ["Grep", "a parent folder with a deep public key glob", { pattern: "x", path: "~", glob: ".ssh/**/*.pub" }],
+    // A repository's `.docker` folder is no home folder's, so its `config*` passes.
+    ["Grep", "the project with a Docker config glob", { pattern: "x", path: ".", glob: ".docker/config*" }],
+    ["Grep", "a repository with a Docker config glob", { pattern: "x", path: "/srv/u/app", glob: ".docker/config*" }],
+    ["Grep", "a config parent folder with a file-type glob", { pattern: "x", path: "~/.config", glob: "**/*.toml" }],
+    ["Grep", "a parent folder with a negated ssh folder glob", { pattern: "x", path: "~", glob: "!**/.ssh/**" }],
+    ["Grep", "a repository's Docker folder under a root folder", { pattern: "x", path: "/srv/root/app/.docker" }],
     // A local path is never a URL, so the REST endpoint rules do not judge it.
     // The path segment is interpolated: the mirror's home-folder pattern would read a literal one as a macOS home.
     ["Read", "a route file under api/v1", { file_path: `/srv/u/app/api/v1/${"users"}/[id]/tokens/route.ts` }],
@@ -4503,6 +6284,8 @@ if (!projectMode) {
   {
     const reason = out(fileTool("Read", { file_path: "/srv/u/app/.env" }))?.hookSpecificOutput?.permissionDecisionReason ?? "";
     /never read a local credential \(a \.env file\)/.test(reason) ? ok("secret-guard Read: the deny names its surface") : fail(`secret-guard Read: the deny: ${reason || "(none)"}`);
+    const folder = out(fileTool("Grep", { pattern: "x", path: "/srv/u/.config/gh" }))?.hookSpecificOutput?.permissionDecisionReason ?? "";
+    /^ensemble secret-guard: never read a local credential \(a search of the `\.config\/gh` folder\)\. Ask the user for the one value the work needs\.$/.test(folder) ? ok("secret-guard Grep: the folder deny names the folder") : fail(`secret-guard Grep: the folder deny: ${folder || "(none)"}`);
   }
   // Any other tool keeps today's behaviour: only tool_input.command is read.
   for (const [tool, input] of [["Edit", { file_path: "/srv/u/app/.env" }], ["Glob", { pattern: "**/.env*", path: "/srv/u/.ssh/id_ed25519" }]])
@@ -4572,7 +6355,7 @@ if (!projectMode) {
 }
 
 // ── The hot core from the hook: a release copy (<plugin>/method) gives it by profile, to the session and each sub-agent. ──
-if (!projectMode) {
+if (!projectMode && !GATE_ONLY) {
   const methodSrc = [join(SCRIPTS, "..", "method"), join(SCRIPTS, "..", "..", "method")].find((d) => existsSync(join(d, "CLAUDE.hot.md")));
   // The source and a release have method/ (the export checks the release's files); a copy without one skips.
   if (!methodSrc) skip("hot core from the hook: no method/ beside this copy");
@@ -4586,7 +6369,7 @@ if (!projectMode) {
     if (!unpointed.length) ok("CLAUDE.hot.light.md: every directive ends with its (core §…) pointer");
     else fail(`CLAUDE.hot.light.md: directives without a pointer: ${unpointed.map((l) => l.slice(0, 40)).join(" | ")}`);
     // The Brief every delegation directive is generic: BMad comes from bmad-skill-residue where BMad is visible. Its
-    // pointer names a core section (today §BMad-first), so the pointer is left out of the BMad check.
+    // pointer names a core section (today §Delegation), so the pointer is left out of the BMad check.
     {
       const hot = readFileSync(join(methodSrc, "CLAUDE.hot.md"), "utf8");
       const directives = hot.split(/\n(?=- \*\*)/).slice(1);
@@ -4690,11 +6473,11 @@ if (!projectMode) {
     const LIGHT = "# Method — light hot core";
     const PATHLINE = `ensemble method-sync-check: method folder: ${join(rel, "method")}`;
     // `above`: files in the folder above the project, which is then a subfolder (with `inHome`, that folder is HOME);
-    // `plugin`: another plugin copy.
-    const hotRun = ({ files = {}, above, vars = {}, source = "startup", userFile, plugin = rel, inHome = false } = {}) => {
+    // `plugin`: another plugin copy; `home`: a given HOME folder.
+    const hotRun = ({ files = {}, above, vars = {}, source = "startup", userFile, plugin = rel, inHome = false, home: givenHome } = {}) => {
       const outer = fresh("hotproj");
       const proj = above ? join(outer, "sub") : outer;
-      const home = inHome ? outer : fresh("hothome");
+      const home = inHome ? outer : (givenHome ?? fresh("hothome"));
       mkdirSync(join(home, ".claude"), { recursive: true });
       for (const [base, set] of [[outer, above ?? {}], [proj, files]]) {
         for (const [name, body] of Object.entries(set)) {
@@ -4771,6 +6554,122 @@ if (!projectMode) {
       else fail(`hot core from the hook: ${label}: exit ${r.status}, ${c.length} chars: ${c.slice(0, 160)}`);
     }
 
+    // The update notice: once per version, from the copy's method/VERSION and CHANGELOG.md, with the last version it
+    // showed for as a stamp in CLAUDE_PLUGIN_DATA (a folder under a temp HOME here). The versions are fixture values.
+    const [OLD, NEW, OTHER] = ["1.0.0", "2.0.0", "3.0.0"];
+    const noticeCopy = (version, changelog, from = rel) => {
+      const p = join(fresh("noticeplugin"), "plugin");
+      cpSync(from, p, { recursive: true });
+      writeFileSync(join(p, "method", "VERSION"), `${version}\n`);
+      if (changelog !== undefined) writeFileSync(join(p, "CHANGELOG.md"), changelog);
+      return p;
+    };
+    const LOG = `# Changelog\n\n## ${NEW}\n\nA new switch.\n\n## ${OLD}\n\nThe first notes.\n`;
+    const pNew = noticeCopy(NEW, LOG);
+    const pExc = noticeCopy(NOTICE_WITHOUT_STAMP, `# Changelog\n\n## ${NOTICE_WITHOUT_STAMP}\n\nThe excepted notes.\n`);
+    const pNoSection = noticeCopy(OTHER, LOG);
+    const pNoLog = noticeCopy(NEW);
+    // The longest section the shipped CHANGELOG has, under the fixture version: the source keeps it in mirror/, a
+    // release at its root.
+    const shipped = [join(TESTS, "..", "mirror", "CHANGELOG.md"), join(TESTS, "..", "CHANGELOG.md")].find((f) => existsSync(f));
+    const longest = (shipped ? readFileSync(shipped, "utf8") : "").replace(/\r\n/g, "\n").split(/^(?=## )/m).filter((s) => s.startsWith("## "))
+      .map((s) => s.slice(s.indexOf("\n") + 1).trim()).sort((a, b) => b.length - a.length)[0] ?? "";
+    const longLog = `# Changelog\n\n## ${NEW}\n\n${longest}\n`;
+    const lastLine = longest.split("\n").at(-1);
+    const maxLine = Math.max(0, ...longest.split("\n").map((l) => l.length));
+    const pLong = noticeCopy(NEW, longLog);
+    const pLongDamaged = noticeCopy(NEW, longLog, dmg);
+    const CUT = "(cut here: the rest is in ";
+    // `data`: "dir" (the folder exists), "missing" (it does not yet), "file" (a file stands in its place, so nothing
+    // can be written there) or "none" (no CLAUDE_PLUGIN_DATA).
+    const noticeRun = ({ plugin = pNew, stamp, data = "dir", vars = {}, ...opts } = {}) => {
+      const home = fresh("noticehome");
+      const dir = join(home, ".claude", "plugins", "data", "ensemble-ensemble");
+      mkdirSync(dirname(dir), { recursive: true });
+      if (data === "dir") mkdirSync(dir);
+      if (data === "file") writeFileSync(dir, "");
+      // A non-empty folder at the stamp's name: the folder takes the new file, the rename over the stamp fails.
+      if (data === "stampdir") {
+        mkdirSync(join(dir, NOTICE_STAMP), { recursive: true });
+        writeFileSync(join(dir, NOTICE_STAMP, "keep"), "");
+      }
+      if (stamp !== undefined) writeFileSync(join(dir, NOTICE_STAMP), `${stamp}\n`);
+      const start = (more = {}) => {
+        const r = hotRun({ ...opts, ...more, plugin, home, vars: { ...(data === "none" ? {} : { CLAUDE_PLUGIN_DATA: dir }), ...vars, ...more.vars } });
+        let now = null;
+        try { now = readFileSync(join(dir, NOTICE_STAMP), "utf8").trim(); } catch { /* none */ }
+        return { status: r.status, c: ctx(r), s: sys(r), stamp: now, dirThere: existsSync(dir) };
+      };
+      return { ...start(), again: start };
+    };
+    const told = (o) => o.c.includes("tell the user once");
+    const userLine = (from, to, plugin) => `ensemble ${from ? `${from} → ` : ""}${to}. What changed: ${join(plugin, "CHANGELOG.md")}`;
+    const quiet = (o) => !told(o) && !o.s.includes("What changed") && !/ensemble method-sync-check: ensemble \d/.test(o.s);
+    const noticeRows = [
+      ["a stamp of another version: the notice once, the version's section only, then the stamp", { stamp: OLD },
+        (o) => o.s.includes(userLine(OLD, NEW, pNew)) && told(o) && o.c.includes(`## ${NEW}\n\nA new switch.`) && !o.c.includes("The first notes.")
+          && !o.c.includes(CUT) && o.stamp === NEW && quiet(o.again())],
+      ["the stamp names this version: nothing, and the stamp stays", { stamp: NEW }, (o) => quiet(o) && o.stamp === NEW],
+      ["no stamp, the version the exception names: the notice once, then the stamp", { plugin: pExc },
+        (o) => o.s.includes(userLine("", NOTICE_WITHOUT_STAMP, pExc)) && told(o) && o.c.includes("The excepted notes.") && o.stamp === NOTICE_WITHOUT_STAMP && quiet(o.again())],
+      ["no stamp, any other version: a first install, silent, then the stamp", {}, (o) => quiet(o) && o.stamp === NEW],
+      ["profile off: no notice and no stamp written; the next start in light gives it", { stamp: OLD, vars: { ENSEMBLE_PROFILE: "off" } },
+        (o) => quiet(o) && o.stamp === OLD && told(o.again({ vars: { ENSEMBLE_PROFILE: "light" } }))],
+      ["profile full: the notice", { stamp: OLD, vars: { ENSEMBLE_PROFILE: "full" } }, (o) => told(o) && o.c.startsWith(FULL) && o.stamp === NEW],
+      ["no CLAUDE_PLUGIN_DATA: no notice and nothing written", { plugin: pExc, data: "none" }, (o) => quiet(o) && !o.dirThere],
+      ["on resume: no notice, and the stamp stays", { stamp: OLD, source: "resume" }, (o) => quiet(o) && o.stamp === OLD],
+      ["on fork: no notice, and the stamp stays", { stamp: OLD, source: "fork" }, (o) => quiet(o) && o.stamp === OLD],
+      ["on clear: the stamp decides", { stamp: OLD, source: "clear" }, (o) => told(o) && o.stamp === NEW],
+      ["after a compaction: the stamp decides", { stamp: OLD, source: "compact" }, (o) => told(o) && o.stamp === NEW],
+      ["the stamp folder missing: created, the notice once", { plugin: pExc, data: "missing" }, (o) => told(o) && o.stamp === NOTICE_WITHOUT_STAMP && quiet(o.again())],
+      // A notice it cannot record would come back at every start: without the stamp, no notice.
+      ["the stamp folder cannot be written: no notice, at this start or the next", { plugin: pExc, data: "file" }, (o) => quiet(o) && o.status === 0 && quiet(o.again())],
+      ["the stamp cannot be renamed into place (a non-empty folder at its name): no notice, at this start or the next", { plugin: pExc, data: "stampdir" }, (o) => quiet(o) && o.status === 0 && quiet(o.again())],
+      ["a CHANGELOG with no section for the version: the user line alone", { plugin: pNoSection, stamp: OLD },
+        (o) => o.s.includes(userLine(OLD, OTHER, pNoSection)) && !told(o) && !o.c.includes("A new switch.") && o.stamp === OTHER],
+      ["no CHANGELOG: the user line alone, without a path", { plugin: pNoLog, stamp: OLD },
+        (o) => o.s.includes(`ensemble ${OLD} → ${NEW}.`) && !o.s.includes("What changed") && !told(o) && o.stamp === NEW],
+      ["light with the longest shipped section: the whole section, not cut", { plugin: pLong, stamp: OLD },
+        (o) => longest.length > 1000 && told(o) && o.c.includes(lastLine) && !o.c.includes(CUT) && o.c.length < 9500],
+      // Every notice the fixture can raise: the full core, a direct import line, the longest DAMAGED note, a skipped
+      // file and a guard off (those two for the user). The section gets what is left: cut near the cap, never over it.
+      ["full + every other notice + the longest shipped section: cut to the room left, under 9 500 characters",
+        { plugin: pLongDamaged, stamp: OLD, vars: { ENSEMBLE_PROFILE: "full", ENSEMBLE_SECRET_GUARD: "off" },
+          files: { "CLAUDE.local.md": `@${"x/".repeat(60)}CLAUDE.hot.md\n`, ".claude/ensemble.local.json": "{" } },
+        (o) => o.c.startsWith(FULL) && ["loads twice", "DAMAGED", "tell the user once", CUT].every((n) => o.c.includes(n))
+          && o.c.length < 9500 && o.c.length > 9500 - maxLine - 300 && o.s.includes("is skipped") && o.s.includes("guards switched off")],
+    ];
+    for (const [label, opts, want] of noticeRows) {
+      const o = noticeRun(opts);
+      if (o.status === 0 && want(o)) ok(`update notice: ${label}`);
+      else fail(`update notice: ${label}: exit ${o.status}, stamp ${o.stamp}, ${o.c.length} chars; user: ${o.s.slice(0, 200) || "(none)"}`);
+    }
+
+    // The runtime line: below Node.js 24 the hook names the version to the user and the model. The decision is a pure
+    // function, tried on version strings; 24.0 to 24.7 give nothing at start (only spec wildcards need 24.8).
+    const oldNode = [["22.11.0", true], ["23.11.1", true], ["v20.0.0", true], ["24.0.0", false], ["24.7.0", false], ["24.8.0", false], ["26.1.0", false]];
+    const wrong = oldNode.filter(([v, want]) => typeof nodeTooOld !== "function" || nodeTooOld(v) !== want);
+    if (!wrong.length) ok(`runtime: below Node.js 24 is too old, 24.0 and later is not (${oldNode.map(([v]) => v).join(", ")})`);
+    else fail(`runtime: the Node.js decision is wrong for ${wrong.map(([v]) => v).join(", ")}`);
+    const current = hotRun({ vars: { ENSEMBLE_PROFILE: "off" } });
+    if (!ctx(current).includes("Node.js") && !sys(current).includes("Node.js")) ok("runtime: the Node.js this suite runs on gives no runtime line");
+    else fail(`runtime: a runtime line on Node.js ${process.versions.node}: ${sys(current).slice(0, 200)}`);
+    // The line's wiring: the hook run with an --import that redefines process.versions.node before it loads.
+    const OLD_NODE = { NODE_OPTIONS: "--import=data:text/javascript,Object.defineProperty(process.versions,'node',{value:'22.1.0'})" };
+    const NODE_USER = "Node.js 22.1.0 runs the hooks, and they need Node.js 24 or later. Install a newer Node.js";
+    const NODE_MODEL = "Node.js 22.1.0 runs the hooks, and they need Node.js 24 or later. Tell the user once to install Node.js 24 or later";
+    const at22 = hotRun({ vars: OLD_NODE });
+    const resumed22 = hotRun({ vars: OLD_NODE, source: "resume" });
+    const budget22 = noticeRun({ plugin: pLongDamaged, stamp: OLD, vars: { ENSEMBLE_PROFILE: "full", ENSEMBLE_SECRET_GUARD: "off", ...OLD_NODE },
+      files: { "CLAUDE.local.md": `@${"x/".repeat(60)}CLAUDE.hot.md\n`, ".claude/ensemble.local.json": "{" } });
+    const runtimeRows = [
+      ["at startup under Node.js 22: the user line and the model line", at22.status === 0 && sys(at22).includes(NODE_USER) && ctx(at22).includes(NODE_MODEL)],
+      ["on resume under Node.js 22: neither line", resumed22.status === 0 && !sys(resumed22).includes("Node.js") && !ctx(resumed22).includes("Node.js")],
+      ["full + every other notice + the longest shipped section under Node.js 22: the model line kept, under 9 500 characters",
+        budget22.status === 0 && budget22.c.includes(NODE_MODEL) && budget22.c.includes(CUT) && budget22.c.length < 9500 && budget22.s.includes(NODE_USER)],
+    ];
+    for (const [label, good] of runtimeRows) good ? ok(`runtime: ${label}`) : fail(`runtime: ${label}`);
+
     // subagent-brief gives every sub-agent type the same core by profile, with the folder line, but a fork, which holds
     // its parent's copy; 30 path-scoped rules are cut with "and N more", and the whole stays under the ~10 000
     // characters Claude Code passes in full.
@@ -4792,7 +6691,7 @@ if (!projectMode) {
       ["Plan: the core", { type: "Plan" }, (c) => c.startsWith(LIGHT)],
       ["a custom agent: the core", { type: "probe-reader" }, (c) => c.startsWith(LIGHT)],
       ["general-purpose, its project's CLAUDE.md importing the hot core: the core", { type: "general-purpose", files: { "CLAUDE.md": "@method/CLAUDE.hot.md\n" } }, (c) => c.startsWith(LIGHT)],
-      ["a fork: no core and no folder line", { type: "fork", vars: { ENSEMBLE_PROFILE: "full" } }, (c) => !c.includes(FULL) && !c.includes("method folder: ")],
+      ["a fork: no core and no folder line, but the dispatcher sentence", { type: "fork", vars: { ENSEMBLE_PROFILE: "full" } }, (c) => !c.includes(FULL) && !c.includes("method folder: ") && c.includes("stay with whoever dispatched you")],
       ["full + 30 path-scoped rules: cut with and N more, at most 9 990 characters", { vars: { ENSEMBLE_PROFILE: "full" }, files: rules30 },
         (c) => c.startsWith(FULL) && c.includes("`.claude/rules/r00.md`") && !c.includes("r29.md") && /, and \d+ more in \.claude\/rules\/\./.test(c) && c.length <= 9990],
       // The playbook list of playbook-hints, read from the same setting: on in light and full, off with the profile off,
@@ -4873,4 +6772,4 @@ else ok("ADDITIONAL_CONTEXT_EVENTS export intact");
 if (ONLY) console.log(`\nFiltered by --only ${ONLY}: not a full-suite result.`);
 if (failures) { console.error(`\n${failures} hook-contract violation(s), ${passed} ✓, ${skipped} skipped; the temp folder stays: ${TMP}`); process.exit(1); }
 removeOwnTemp(TMP, TMP_ROOT, "hook-test-");
-console.log(`\nAll ${hookFiles.length} hook(s) conform${projectMode ? "" : ", and resolve the project root from a plugin-like copy"}: ${passed} ✓, ${skipped} skipped.`);
+console.log(`\nAll ${hookFiles.length} hook(s) conform${projectMode || GATE_ONLY ? "" : ", and resolve the project root from a plugin-like copy"}: ${passed} ✓, ${skipped} skipped${GATE_ONLY ? " (subset gate: not a full-suite result)" : ""}.`);

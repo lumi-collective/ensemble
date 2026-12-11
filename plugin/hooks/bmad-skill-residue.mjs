@@ -6,7 +6,7 @@
 // (../scripts/bmad-drift.mjs). The rules live in the gate only.
 //
 // Fail-silent: no gate, a green gate, a gate that cannot run, or any error here → no drift output, exit 0.
-import { emitAdditionalContext, exitDrained, hookSetting, profileSetting, unnamed } from "./_hook-io.mjs";
+import { emitAdditionalContext, exitDrained, hookSetting, profileSetting, readPayload, unnamed } from "./_hook-io.mjs";
 import { bmadVisible, resolveProjectRoot, shellEnv } from "./_resolve.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
@@ -25,19 +25,7 @@ const BMAD =
 
 if (hookSetting(import.meta.url) === "off") await exitDrained();
 
-let raw = "";
-try {
-  raw = await new Promise((res) => {
-    let b = "";
-    process.stdin.on("data", (c) => (b += c));
-    process.stdin.on("end", () => res(b));
-    process.stdin.on("error", () => res(b));
-  });
-} catch {
-  process.exit(0);
-}
-let payload = {};
-try { payload = JSON.parse(raw.replace(/^\uFEFF/, "") || "{}"); } catch { process.exit(0); }
+const payload = await readPayload();
 if (payload?.hook_event_name !== "SessionStart" || !payload.cwd) process.exit(0);
 
 // The BMad test runs on the project root, without the plugin-folder fallback the drift gate uses.

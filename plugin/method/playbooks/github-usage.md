@@ -3,15 +3,15 @@
 > The instantiation of core §Permission posture for GitHub. **Default is the `gh` CLI. The GitHub MCP is
 > opt-in and used ONLY for structured *rich reads* — never for writes.** A blanket "MCP-first" is wrong
 > for an enforcement-first method: the GitHub gates are wired to the **Bash** tool, and an
-> `mcp__github__*` call is a different namespace those gates never see.
+> `mcp__github__*` call is a different namespace those gates never see (only `secret-guard` reads `mcp__` calls).
 
 ## Why writes stay on `gh` (the load-bearing reason)
 
 Every GitHub gate keys on the Bash tool: a `Bash(gh …)` permission allowlist where you keep one,
-`tool-contract.mjs` (`matcher:"Bash"`), and `code-review-reminder.mjs` (`matcher:"Bash"`; off by default,
-`ENSEMBLE_CODE_REVIEW_REMINDER=on`), which reminds Claude of the gated Definition-of-Done review right before a
-`gh pr create|merge`. Move a write to `mcp__github__create_pull_request` and **none of those run** — the review
-reminder before an outward-facing PR silently vanishes. So writes stay on `gh`, where the
+and `command-check.mjs` (`matcher:"Bash|PowerShell"`): its contract part, and its reminder part (off by default,
+`ENSEMBLE_COMMAND_CHECK=all`), which reminds Claude of the gated Definition-of-Done review right after a
+`gh pr create|merge` or a push of a `feature/` or `fix/` branch. Move a write to `mcp__github__create_pull_request`
+and **none of those run** — where you turned the reminder on, it silently vanishes for an outward-facing PR. So writes stay on `gh`, where the
 gates live and the core §Ask before irreversible confirmation before publishing applies.
 
 ## Operation-class policy
@@ -79,9 +79,11 @@ tools you actually use for prompt-light rich reads.
 ## Caveats
 
 - **Context cost** is normally fine: Claude Code Tool Search defers the ~90 tool schemas (only names +
-  server instructions load at session start). **But** deferral is OFF on Vertex AI, on a non-first-party
-  `ANTHROPIC_BASE_URL`, and on models without `tool_reference` (e.g. Haiku) — there all schemas load
-  upfront, so on those setups the narrowed toolset list (route 1) is mandatory to stay lean.
+  server instructions load at session start). **But** some setups load all schemas upfront, for example: models
+  older than Opus 4, Sonnet 4 and Haiku 4.5 (on Google Cloud's Agent Platform, older than the 4.5 models), Microsoft
+  Foundry deployments hosted on Azure, `ENABLE_TOOL_SEARCH=false`, `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` (unless
+  managed settings keep tool search on), the HIPAA configuration, and an `ANTHROPIC_BASE_URL` gateway that rejects
+  tool search. On those setups the narrowed toolset list (route 1) is mandatory to stay lean.
 - **MCP output is capped** (~25k tokens, `MAX_MCP_OUTPUT_TOKENS`) — a large FAILED-job CI log can be
   truncated; fall back to `gh run view --log-failed` for the full dump if needed.
 - **New credential**: the MCP needs a PAT (or OAuth grant) that `gh` already has via `gh auth` — a second

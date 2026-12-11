@@ -33,32 +33,19 @@
 // option (`--pre`, `--filter`, `--textconv`), `-z`, `-O`, a pipe, `;`, `&&`, `||`, `&`, a redirection, a second line,
 // and command or process substitution all deny as before.
 //
-// Deny-only, fail-OPEN on internal error (never blocks unrelated work); mirrors tool-contract.mjs's shape.
-import { emitDeny, exitDrained, hookSetting } from "./_hook-io.mjs";
+// Deny-only, fail-OPEN on internal error (never blocks unrelated work); mirrors command-check.mjs's shape.
+import { emitDeny, exitDrained, hookSetting, readPayload } from "./_hook-io.mjs";
 
 if (hookSetting(import.meta.url) === "off") await exitDrained();
 
-async function readStdin() {
-  return await new Promise((resolve) => {
-    let b = "";
-    process.stdin.on("data", (c) => (b += c));
-    process.stdin.on("end", () => resolve(b));
-    process.stdin.on("error", () => resolve(b));
-  });
-}
-
-let payload = {};
-try {
-  payload = JSON.parse((await readStdin()).replace(/^\uFEFF/, "") || "{}");
-} catch {
-  process.exit(0);
-}
+const payload = await readPayload();
 
 if (payload?.hook_event_name !== "PreToolUse") process.exit(0);
 
 // An MCP call (hooks.json's `^mcp__` group): the strings under the parameters that carry a command, program code
 // or a locator, at any depth, arrays included (the strings of an array under a command or code key are one argv, each
-// quoted so the split rebuilds it, and its words joined by blanks for the RAW rules). The commands are judged as one
+// quoted so the split rebuilds it, and its words joined by blanks for the RAW rules; a command string with an `args`
+// array beside it is one argv too). The commands are judged as one
 // command, never with the Bash-only exceptions; the code (`code`) is a program, not a shell command, so only the rules
 // that read the raw text judge it (RAW, not SPLIT); each locator by the credential-file, dotenv-path and REST rules
 // (LOCATOR_RULES). Prose parameters (text, description, query, summary) are not read: a sentence that names a command
@@ -74,8 +61,8 @@ const MCP = typeof payload.tool_name === "string" && payload.tool_name.startsWit
 // REST rules skip it. Grep's glob is judged by its pieces at blanks, commas and braces, a `!` piece skipped, and each
 // piece also under the path (Claude Code hands rg one --glob per blank-separated part, split again at commas unless
 // the part holds a `{…}`; the split here is finer). Grep's `pattern` is never read (a search for a
-// token's name is no read), a folder path is no credential read, as with a shell `grep -r`, and a resource's `server`
-// is never read.
+// token's name is no read), a folder path is no credential read unless it is a known credential folder (FOLDER below),
+// as with a shell `grep -r`, and a resource's `server` is never read.
 const TOOL = payload.tool_name;
 const FILE_KEYS = TOOL === "Read" ? ["file_path"] : TOOL === "Grep" ? ["path"] : TOOL === "ReadMcpResourceTool" ? ["uri"] : null;
 const LOCAL = TOOL === "Read" || TOOL === "Grep";
@@ -102,19 +89,23 @@ if (MCP) {
         codes.push(argv.join(" ")); // the RAW rules read its words as written: `gh auth token`, `env | grep token`
       }
       if (argv.length < v.length) for (const x of v) stack.push([x, key]);
-    } else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) stack.push([x, k]);
+    } else if (v && typeof v === "object") {
+      // A command with its arguments beside it (`{"command":"cat","args":[".env"]}`) is one argv.
+      const ck = [...CMD_KEYS].find((c) => typeof v[c] === "string");
+      if (ck && Array.isArray(v.args)) stack.push([[v[ck], ...v.args], ck]);
+      for (const [k, x] of Object.entries(v)) stack.push([x, k]);
+    }
   }
 }
 const raw = MCP ? cmds.join("\n") : FILE_KEYS ? "" : payload?.tool_input?.command;
 if (FILE_KEYS ? !locs.length : MCP ? !raw && !codes.length && !locs.length : !raw || typeof raw !== "string") process.exit(0);
-// A command carried onto the next line by a pipe (or `||`) is one command, and so, for the RAW rules, is one folded
-// with `\` line continuations: join it before matching. split() reads a continuation itself, as a shell does (only
-// after an odd run of backslashes, never in a comment), so SPLIT judges `shell`.
+// For the RAW rules a command carried onto the next line by a pipe (or `||`) is one command, and so is one folded
+// with `\` line continuations: join it before matching. split() reads both itself, as a shell does (a continuation
+// only after an odd run of backslashes; neither in a comment nor after an escaped `|`), so SPLIT judges the raw text.
 const pipes = (s) => s.replace(/\|\s*\n\s*/g, "| ");
 const fold = (s) => pipes(s.replace(/\\\r?\n/g, " "));
 const cmd = fold(raw);
 const code = fold(codes.join("\n"));
-const shell = pipes(raw);
 
 // Atoms in order inside one segment, each searched from where the previous one ended. Linear, where one regex with a
 // wildcard between the atoms (`a[^\n]*b[^\n]*c`) backtracked for minutes on a long repetitive command (2026-11-05).
@@ -156,22 +147,30 @@ const GH = /(?:\b|(?<![\w-])-\w*?)gh\b/i;
 // `pipe` says a `|` ends it, `ins` holds the sources of its input redirections (`< file`), `into` marks a `>(…)`. A
 // `$(…)` or backtick inside double quotes is a segment of its own, as it runs; so is an unquoted `$(…)`, and the word
 // around it goes on after it, without its text. A comment (an unquoted `#` that starts a word, or follows a subshell's `)`, never the `)` of a
-// `$(`, `$((`, `<(` or `>(`) runs to the end of its line. An escaped newline is no character: it joins the lines. A
+// `$(`, `$((`, `<(` or `>(`; in PowerShell any `)`) runs to the end of its line. An escaped newline (not an escaped
+// carriage return, but in PowerShell) is no character: it joins the lines. A
 // heredoc's body is skipped, to its closing line or, never closed, to the end, as bash reads it, and kept as the
 // segment's `body` with a here-string's word (segments() splits it again where a shell runs it); a `<<` inside `$((…))`,
-// or before a digit or `(`, is a shift (shortcut: in a `((x<<y))` command `<<y` opens a heredoc, and `cat <<2` opens
-// none; fix it when either shows up in use). In `$'…'` a `\` escapes the next character, a quote too. PowerShell's
-// escape is the backtick, and its `\` is a path separator. One pass, so linear.
+// `$[…]` or a `((…))` command, before `(`, or between two digits, is a shift (shortcut: `x=1<<2` opens a heredoc in bash and
+// is read as a shift; fix it when it shows up in use). In `$'…'` a `\` escapes the next character, a quote too.
+// Where shells read the text two ways, `amb` asks segments() for the other reading (`alt`): dash has no `$'…'`, so its
+// quote ends at an escaped `'`; after an array's or an extended glob's `)` bash reads a glued `#` as a word, zsh as a
+// comment; a glued `((` that holds a command (`((echo a)# …`) is two subshells, so a `#` after its inner `)` starts a
+// comment there. PowerShell's escape is the backtick, and its `\` is a path separator. One pass (two for `amb`), so linear.
 const PS = payload.tool_name === "PowerShell";
-const SHIFT = /<<-?[ \t]*[\d(]/y;
-function split(c) {
+const SHIFT = /(?<=\d)<<-?[ \t]*\d|<<-?[ \t]*\(/y;
+function split(c, alt = false) {
+  let amb = false;
   const out = [];
   let cur = { words: [] }; // the segment being read
   let w = null; // the word being read, null between words
   let q = null; // the open quote
   let to = null; // what the next word is: ">" an output target (dropped), "<" an input's source, "<<<" a here-string
-  const parens = []; // the kind of each open `(`: "$" a `$(`, `<(` or `>(`, "a" inside a `$((`, "(" a subshell
+  // The kind of each open `(`: "$" a `$(`, `<(` or `>(`, "a" inside a `$((` or `((`, "=" an array's (`a=(`) or an
+  // extended glob's (`@(`), "(" a subshell; and "[" for an open `$[`.
+  const parens = [];
   let closed = "("; // the kind the last `)` closed
+  let dol = -2; // the index of the last unquoted, unescaped `$`, but not a `$$`'s second
   const open = []; // the substitutions open inside double quotes: `"` for `$(`, "`" for a backtick, `(` for a paren in one
   const outer = []; // per unquoted `$(`: the segment, word and redirection it interrupts, and its `parens` depth
   const bodies = []; // the heredocs opened on this line, `{ d, tabs, owner }`: their closing word, `<<-`, their segment
@@ -188,7 +187,7 @@ function split(c) {
     if (cw === null || (cw?.[0] === "env" && !cw[1].length)) w = a;
   };
   const esc = PS ? "`" : "\\";
-  const cont = (k) => (c[k + 1] === "\n" ? 1 : c[k + 1] === "\r" && c[k + 2] === "\n" ? 2 : 0); // an escaped newline
+  const cont = (k) => (c[k + 1] === "\n" ? 1 : PS && c[k + 1] === "\r" && c[k + 2] === "\n" ? 2 : 0); // an escaped newline
   // From the newline at `at`, past every pending heredoc's body (kept on its segment): the index of its closing line's
   // newline, or the end.
   const pastBodies = (at) => {
@@ -232,7 +231,10 @@ function split(c) {
     const ch = c[i];
     if (q === "'" || q === "$'") {
       if (ch === "'") q = null;
-      else w += q === "$'" && ch === "\\" ? (c[++i] ?? "") : ch;
+      else if (q === "$'" && ch === "\\") {
+        amb ||= c[i + 1] === "'";
+        w += c[++i] ?? "";
+      } else w += ch;
     } else if (q === '"') {
       if (ch === '"') q = null;
       else if ((ch === "$" && c[i + 1] === "(") || (ch === "`" && !PS)) {
@@ -251,14 +253,14 @@ function split(c) {
     else if (ch === "'" || ch === '"') {
       q = ch;
       w ??= "";
-    } else if (ch === "$" && c[i + 1] === "'" && !PS) {
+    } else if (ch === "$" && c[i + 1] === "'" && !PS && !alt) {
       q = "$'";
       w ??= "";
       i++;
-    } else if (ch === "#" && w === null && (i === 0 || /[\s;&|(]/.test(c[i - 1]) || (c[i - 1] === ")" && closed === "("))) {
+    } else if (ch === "#" && ((w === null && (i === 0 || /[\s;&|(]/.test(c[i - 1]) || (c[i - 1] === ")" && (closed === "(" || (closed === "=" && !alt) || (closed === "a" && !alt))))) || (PS && c[i - 1] === ")"))) {
       const n = c.indexOf("\n", i); // a comment: an apostrophe or `<<` in it is text
       i = (n < 0 ? c.length : n) - 1;
-    } else if (ch === "<" && c[i + 1] === "<" && c[i + 2] !== "<" && !PS && parens.at(-1) !== "a" && !((SHIFT.lastIndex = i), SHIFT.test(c))) {
+    } else if (ch === "<" && c[i + 1] === "<" && c[i + 2] !== "<" && !PS && parens.at(-1) !== "a" && parens.at(-1) !== "[" && !((SHIFT.lastIndex = i), SHIFT.test(c))) {
       // A heredoc: its closing word, with quotes and backslashes taken out.
       let j = i + 2;
       const tabs = c[j] === "-";
@@ -290,7 +292,15 @@ function split(c) {
     else if (!PS && (ch === "{" || ch === "}") && (w !== null || (ch === "{" && i + 1 < c.length && !/\s/.test(c[i + 1])))) w = (w ?? "") + ch;
     else if (ch === "\n" || ";&|(){}".includes(ch) || (ch === "`" && !PS)) {
       // A case pattern's `)` (and its optional opening `(`) closes no paren: in `$(case a in a) cat .env;; esac)`
-      // the `cat` runs inside the substitution. `;;`, `;&` and `;;&` end an item; a pattern follows.
+      // the `cat` runs inside the substitution. `;;`, `;&` and `;;&` end an item; a pattern follows. In `esac)` the case
+      // closes first, then the `)` closes its paren.
+      if (ch === ")" && w === "esac" && !cur.words.length) word();
+      // An open `$[` goes on across its line in the first reading, bash's and zsh's (`$[1 +⏎x<<2]`), and ends there in
+      // the second, dash's, which never opens one.
+      if (ch === "\n" && parens.at(-1) === "[") {
+        amb = true;
+        if (alt) while (parens.at(-1) === "[") parens.pop();
+      }
       const cs = cases.at(-1)?.depth === parens.length ? cases.at(-1) : null;
       if (cs?.pat && ch === ")") {
         seg(false);
@@ -324,9 +334,10 @@ function split(c) {
       }
       if (ch === "(" && c[i - 1] === ">") cur.into = true; // a `>(…)`: what a `tee` writes reaches its input
       if (ch === "\n" && bodies.length) i = pastBodies(i);
-      if (ch === "(") parens.push(c[i - 1] === "$" || c[i - 1] === "<" || c[i - 1] === ">" ? "$" : (c[i - 1] === "(" && c[i - 2] === "$") || parens.at(-1) === "a" ? "a" : "(");
+      if (ch === "(") parens.push(c[i - 1] === "$" || c[i - 1] === "<" || c[i - 1] === ">" ? "$" : c[i - 1] === "(" || parens.at(-1) === "a" || parens.at(-1) === "[" ? "a" : /[=@!+?*]/.test(c[i - 1]) ? "=" : "(");
       else if (ch === ")") {
         closed = parens.pop() ?? "(";
+        amb ||= (closed === "=" || closed === "a") && c[i + 1] === "#";
         if (outer.at(-1)?.depth === parens.length) ({ cur, w, to } = outer.pop());
       }
       // Back inside the double quotes a substitution closed.
@@ -338,7 +349,13 @@ function split(c) {
           resume(cuts.pop());
         }
       }
-    } else w = (w ?? "") + ch;
+    } else {
+      // `$[…]` is arithmetic, as `$((…))` is: a `<<` in it is a shift. An escaped `\$[` and a `$$[` open none.
+      if (ch === "$") dol = dol === i - 1 ? -2 : i;
+      else if (ch === "[" && dol === i - 1 && !PS) parens.push("[");
+      else if (ch === "]" && parens.at(-1) === "[") parens.pop();
+      w = (w ?? "") + ch;
+    }
   }
   seg(false);
   // A `$(` never closed: the segments it interrupted end with the command.
@@ -346,7 +363,7 @@ function split(c) {
     ({ cur, w, to } = outer.pop());
     seg(false);
   }
-  return out;
+  return Object.assign(out, { amb });
 }
 // The command, with the script of a `sh -c '…'` and a heredoc or here-string body a shell runs split again in its
 // place (two levels deep at most).
@@ -390,20 +407,59 @@ const remote = (args) => {
   const k = options(options(0) + 1);
   return k < args.length ? args.slice(k).join(" ") : undefined;
 };
+// A container's exec runs a command there: the words after the container (docker and podman, past their options; `-e`,
+// `-u`, `-w` and their long names take a value) or after `--` (kubectl), each quoted, as it gets them; undefined when
+// there are none. As getopt reads a cluster: its first valued letter takes the rest of the cluster (`-unode`), or the
+// next word when it is the cluster's last letter (`-u node`, `-itu node`). Their short flags are letters only, so a
+// digit in a cluster is part of a value.
+const EXEC_LONG = /^--(?:env|env-file|user|workdir|detach-keys)$/;
+const inside = (name, args) => {
+  let k = args.indexOf("exec") + 1;
+  if (name === "kubectl") k = args.indexOf("--", k) + 1 || args.length;
+  else {
+    for (; k < args.length && args[k].startsWith("-"); k++) {
+      const v = /^-[a-zA-Z]+$/.test(args[k]) ? [...args[k].slice(1)].findIndex((l) => "euw".includes(l)) : -1;
+      if ((v >= 0 && v === args[k].length - 2) || EXEC_LONG.test(args[k])) k++;
+    }
+    k++;
+  }
+  return k < args.length ? args.slice(k).map(sq).join(" ") : undefined;
+};
 function segments(c, depth = 0) {
-  const all = split(c);
-  // A body piped into `tee` reaches the input of each `>(…)` right after it.
+  const first = split(c);
+  return first.amb ? [...judged(first, depth), ...judged(split(c, true), depth)] : judged(first, depth);
+}
+function judged(all, depth) {
+  // A body piped into `tee` reaches the input of each `>(…)` right after it, and, when the tee is piped on, the next
+  // command's (past more tees). Each tee's answer is kept: a chain walked from every body in it stays linear.
+  const memo = new Map();
   const teed = (j) => {
-    if (commandWord(all[j]?.words ?? [])?.[0] !== "tee") return false;
-    while (all[++j]?.into) if (runsInput(commandWord(all[j].words))) return true;
-    return false;
+    const walked = [];
+    let r = false;
+    for (; commandWord(all[j]?.words ?? [])?.[0] === "tee"; j++) {
+      if (memo.has(j)) {
+        r = memo.get(j);
+        break;
+      }
+      walked.push(j);
+      const piped = all[j].pipe;
+      while (all[j + 1]?.into) if (runsInput(commandWord(all[++j].words))) r = true;
+      if (r || !piped) break;
+      if (runsInput(commandWord(all[j + 1]?.words ?? []))) {
+        r = true;
+        break;
+      }
+    }
+    for (const k of walked) memo.set(k, r);
+    return r;
   };
   return all.flatMap((s, i) => {
     if (depth >= 2) return [s];
     const cw = commandWord(s.words);
     const at = cw && SHELLS.has(cw[0]) ? cw[1].findIndex(isCflag) : -1;
-    // `eval` runs its words, joined, as a command, and so does ssh the words after its host.
-    const script = cw?.[0] === "eval" ? cw[1].join(" ") : cw?.[0] === "ssh" ? remote(cw[1]) : at < 0 ? undefined : cw[1].slice(at + 1).find((a) => a !== "--");
+    // `eval` runs its words, joined, as a command, ssh the words after its host, and a container's exec its command.
+    const script =
+      cw?.[0] === "eval" ? cw[1].join(" ") : cw?.[0] === "ssh" ? remote(cw[1]) : EXECS.has(cw?.[0]) && cw[1].includes("exec") ? inside(cw[0], cw[1]) : at < 0 ? undefined : cw[1].slice(at + 1).find((a) => a !== "--");
     const fed = s.body !== undefined && (runsInput(cw) || (s.pipe && (runsInput(commandWord(all[i + 1]?.words ?? [])) || teed(i + 1))));
     return [s, ...(script === undefined ? [] : segments(script, depth + 1)), ...(fed ? segments(s.body, depth + 1) : [])];
   });
@@ -420,6 +476,8 @@ const WRAPPERS = new Set(["sudo", "doas", "nice", "time", "command", "exec", "bu
 const VALUED = { sudo: "ughpCD", doas: "u", timeout: "sk", xargs: "InPL" };
 // Their long names that take the next word as the value (`sudo --user x`, `timeout --signal KILL`).
 const VALUED_LONG = { sudo: ["--user", "--group", "--host", "--prompt", "--close-from", "--chdir"], timeout: ["--signal", "--kill-after"], xargs: ["--max-args", "--max-procs"] };
+// A cluster with a digit flag whose valued letter takes the next word: xargs's plain flags (GNU and BSD), `-0` among them.
+const DIGIT_CLUSTER = { xargs: new RegExp(`^-[0oprtx]*0[0oprtx]*[${VALUED.xargs}]$`) };
 // A group's closing brace glued to the name is no part of it: zsh runs `{ env}`.
 // Nor is a group's opening brace glued to it: zsh runs `{cat .env}` and `{env}`.
 const nameOf = (w) => w.replace(/^.*[/\\]/, "").replace(/^\{+/, "").replace(/\}+$/, "").toLowerCase();
@@ -429,12 +487,15 @@ function commandAt(words, i) {
     const w = words[i].toLowerCase();
     if (w === "command" && /^-[a-z]*v/i.test(words[i + 1] ?? "")) return -1;
     if (!WRAPPERS.has(w)) return i;
-    // An option that takes a value takes the next word too, when it ends its cluster (`sudo -u www-data`, `sudo -Eu x`).
-    // `-n5` and `--signal=KILL` hold their value.
+    // As getopt reads a cluster: its first letter that takes a value takes the rest of the cluster (`sudo -ubackup`), or
+    // the next word when it is the cluster's last letter (`sudo -u www-data`, `sudo -Eu x`). `-n5` and `--signal=KILL`
+    // hold their value. A digit is read only where it is a plain flag: xargs's `-0`, before only plain flags and a valued
+    // letter that ends the cluster (`xargs -0I x`); any other digit may be part of a value (`sudo -T2h`).
     const valued = VALUED[w];
     while (i + 1 < words.length && /^(-|\d)/.test(words[i + 1])) {
       i++;
-      if ((valued && /^-[a-zA-Z]+$/.test(words[i]) && valued.includes(words[i].at(-1))) || VALUED_LONG[w]?.includes(words[i])) i++;
+      const v = valued && /^-[a-zA-Z]+$/.test(words[i]) ? [...words[i].slice(1)].findIndex((l) => valued.includes(l)) : -1;
+      if ((v >= 0 && v === words[i].length - 2) || VALUED_LONG[w]?.includes(words[i]) || DIGIT_CLUSTER[w]?.test(words[i])) i++;
     }
   }
   return -1;
@@ -486,7 +547,7 @@ function dumps(seg) {
 // redirection's source, whatever the command. A template dotenv file (`.env.example`, `.sample`, `.template`, `.dist`)
 // and a public key are exempt.
 // PowerShell's `gc` and `type` are Get-Content; bash's `type` reads no file.
-const READ = new Set(["cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "awk", "source", ".", "xxd", "od", "strings", "base64", "get-content", ...(PS ? ["gc", "type"] : [])]);
+const READ = new Set(["cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "awk", "source", ".", "xxd", "od", "strings", "base64", "diff", "sort", "get-content", ...(PS ? ["gc", "type"] : [])]);
 // In a bash word a `\` escapes (`'^\.env'` is a pattern); in PowerShell and in an MCP locator it separates folders.
 const ANY_DIR = /^.*[/\\]/;
 const ANY_KEY = /(?:^|[/\\])\.ssh[/\\]+id_[^/\\]*$/i;
@@ -501,17 +562,40 @@ const DOTENV = (w, dir = DIR) => {
   return !w.startsWith("!") && /^\.env(?:[.*?[][^/\\]*)?$/i.test(b) && !/\.(example|sample|template|dist)$/i.test(b);
 };
 const SSH_KEY = (w, key = KEY) => key.test(w) && !/\.pub$/i.test(w);
+// A read verb's wildcard that can reach a private key: `~/.ssh/*`, `id*` (`*.pub`, `config` and `known_hosts*` cannot).
+// `ls ~/.ssh/*` and `chmod 600 ~/.ssh/*` read no key, so only a read verb judges it, and a negated glob
+// (`rg -g '!**/.ssh/**'`) leaves the folder out.
+const KEY_GLOB = PS ? /(?:^|[/\\])\.ssh[/\\]+(?:id?)?[*?[][^/\\]*$/i : /(?:^|\/)\.ssh\/+(?:id?)?[*?[][^/]*$/i;
 // A grep or rg pattern names no file (`rg -n '.env' src` searches for the text): with no -e, -f,
 // --regexp or --file, the first word that is no option and no glob's or `--include`'s value is the pattern, left out.
-const operands = ([name, args]) => {
-  if ((name !== "grep" && name !== "rg") || args.some((a) => /^-[a-zA-Z]*[ef]|^--(?:regexp|file)\b/.test(a))) return args;
+// For the folder rule (`folder`) more words name no searched folder: the value of `-e` or `--regexp` (a pattern), of
+// `-f` or `--file` (a file of patterns, which the file rules still judge) and of a negated glob (`-g '!**/.ssh/**'`).
+const SEARCHES = new Set(["grep", "rg", "ag", "ack"]);
+const PATTERN_OPT = /^(?:-[a-df-zA-Z]*[ef]|--(?:regexp|file))$/;
+const operands = ([name, args], folder = false) => {
+  if (!SEARCHES.has(name)) return args;
+  const value = (j) => folder && (PATTERN_OPT.test(args[j - 1] ?? "") || (args[j].startsWith("!") && /^(?:-g|--i?glob)$/.test(args[j - 1] ?? "")));
+  if (args.some((a) => /^-[a-zA-Z]*[ef]|^--(?:regexp|file)\b/.test(a))) return args.filter((_, j) => !value(j));
   const k = args.findIndex((a, j) => (!a.startsWith("-") || args[j - 1] === "--") && !/^(?:-g|--i?glob|--include)$/.test(args[j - 1] ?? ""));
-  return k < 0 ? args : args.filter((_, j) => j !== k);
+  return args.filter((_, j) => j !== k && !value(j));
+};
+// Each piece of a word's first brace group with the text around it (`~/.ssh/{id_rsa,config}`). The text around a
+// piece is capped at 256 characters a side, so one group of many pieces in a long word builds no string per piece of
+// the whole word's length (shortcut: past the cap a piece is judged with the nearest 256 characters only, so a `!`
+// that starts a longer word is lost, a false deny the safe way, and a key name 256 or more characters past the piece
+// is lost too, which takes a run of that many slashes, `~/{.ssh/,x}///…///id_rsa`; widen it if a real command needs
+// more).
+const expand = (a) => {
+  const m = /^([^{]*)\{([^{}]*)\}(.*)$/s.exec(a);
+  if (!m) return [];
+  const [pre, post] = [m[1].slice(-256), m[3].slice(0, 256)];
+  return m[2].split(",").map((p) => pre + p + post);
 };
 const readOf = (name) => {
-  // A brace expansion's pieces are named too: `{a,.env}` (the pieces, as for Grep's glob). So is a word glued to
-  // a group's closing brace, which zsh runs: `{ cat .env}`.
-  const named = (a) => name(a) || (/[{}]/.test(a) && a.split(/[{},]/).some((p) => name(p)));
+  // A brace expansion's pieces are named too: `{a,.env}` (the pieces, as for Grep's glob), and each piece of the
+  // first group with the text around it (`expand`). So is a word glued to a group's closing brace, which zsh runs:
+  // `{ cat .env}`.
+  const named = (a) => name(a) || (/[{}]/.test(a) && (a.split(/[{},]/).some((p) => name(p)) || expand(a).some((p) => name(p))));
   return {
     test: (c) =>
       segs(c).some((s) => {
@@ -520,6 +604,11 @@ const readOf = (name) => {
         if (cw === null) return false;
         // `git show REV:PATH` prints the file at a revision.
         if (cw[0] === "git" && cw[1].includes("show")) return cw[1].some((a) => a.includes(":") && named(a.replace(/^[^:]*:/, "")));
+        // `find … -exec cat {} \;` reads what find names.
+        if (cw[0] === "find") {
+          const k = cw[1].findIndex((a) => /^-(?:exec|execdir|ok|okdir)$/.test(a));
+          return k >= 0 && READ.has(nameOf(cw[1][k + 1] ?? "")) && cw[1].slice(0, k).some(named);
+        }
         return READ.has(cw[0]) && operands(cw).some(named);
       }),
   };
@@ -601,11 +690,57 @@ const FILES = [
   [/\btea[/\\]+(?:conf|c[\w-]*[*?[])/i, "the `tea` login file (it holds the Gitea token)", "gitea"],
   [/\.git-credentials\b/i, "git's credential store", "local"],
   [/(?<![\w-])[._]netrc\b/i, "a .netrc file", "local"],
-  [/\.aws[/\\]+(?:credentials|c[\w-]*[*?[])/i, "the AWS credentials file", "local"],
+  // Also a piece of a brace group (`~/.aws/{config,credentials}`); a piece holds no `/`, so a long run is scanned once.
+  [/\.aws[/\\]+(?:\{(?:[^{}\s,/\\]*,)*)?(?:credentials|c[\w-]*[*?[])/i, "the AWS credentials file", "local"],
   [/\.docker[/\\]+config\.json\b/i, "the Docker credentials file", "local"],
   [/\.pypirc\b/i, "a .pypirc file", "local"],
   [/\.npmrc\b/i, "an .npmrc file", "local"],
 ];
+// A search of a known credential folder reads every file in it: the Grep tool's `path`, or `grep -r` (`-R`,
+// `--recursive`, `-d recurse`), `rg`, `ag` and `ack` with the folder as an operand. The folder is a path segment anywhere,
+// alone or with a trailing `/` or `/*`; `.docker` counts only in a home folder, because a repository keeps a `.docker/`
+// folder of build files. A parent folder (`~`, `~/.config`) passes, and so does a file inside one (the file rules judge
+// it). With a Grep glob, only a wildcard piece that can reach a secret searches the folder: in `.ssh` that is `*` and
+// `id*`, not `*.pub`, `known_hosts*`, `config*` or `authorized_keys*` (as `cat ~/.ssh/known_hosts*` passes); in the
+// other folders it is every wildcard piece, `config*` too. A wildcard piece under a parent path searches the folder it
+// reaches (`.ssh/*` and `.ssh/id*` under `~`). A non-negated rg glob is an operand, so `--glob '.ssh/*'` reaches the
+// folder too.
+const TAIL = String.raw`(?:[/\\]+(?:\*\*?[/\\]*)?)?$`;
+const FOLDER = new RegExp(String.raw`(?:^|[/\\])(\.ssh|\.aws|\.config[/\\]+(?:gh|glab-cli|tea))${TAIL}`, "i");
+// A home is also root's (`/root`), and a Windows home as Git Bash (`/c/…`) and WSL (`/mnt/c/…`) name it.
+const DOCKER = new RegExp(String.raw`^(?:~|\$\{?HOME\}?|\$env:USERPROFILE|%USERPROFILE%|(?:[A-Za-z]:)?[/\\]+(?:Users|home)[/\\]+[^/\\]+|[/\\]+root|(?:[/\\]+mnt)?[/\\]+[A-Za-z][/\\]+Users[/\\]+[^/\\]+)[/\\]+(\.docker)${TAIL}`, "i");
+const folderOf = (p) => (FOLDER.exec(p) ?? DOCKER.exec(p))?.[1].replace(/[/\\]+/g, "/");
+// grep searches a folder with `-r`, `-R`, `--recursive` or `-d recurse`; rg, ag and ack always do.
+const RECURSIVE = /^(?:-[a-zA-Z]*[rR]|--(?:dereference-)?recursive$|--directories=recurse$)/;
+const recursive = ([name, args]) => name !== "grep" || args.some((a, j) => RECURSIVE.test(a) || (a === "recurse" && /^(?:-d|--directories)$/.test(args[j - 1] ?? "")));
+const searched = (c) => {
+  for (const s of segs(c)) {
+    const cw = commandWord(s.words);
+    if (cw && SEARCHES.has(cw[0]) && recursive(cw)) {
+      const f = operands(cw, true).find((a) => !a.startsWith("-") && folderOf(a));
+      if (f) return folderOf(f);
+    }
+  }
+};
+// The ssh files that hold no secret. Elsewhere `config` is the credential (Docker's, tea's); in `.config/gh` it holds
+// none, but a Grep there with `config*` denies, as rare and on the safe side.
+const PUBLIC = /(?:\.pub|(?:^|[/\\])(?:known_hosts|config|authorized_keys)[^/\\]*)$/i;
+const reaches = (g, folder) => /[*?[]/.test(g) && !(/^\.ssh$/i.test(folder ?? "") && PUBLIC.test(g));
+// The Grep tool: its `path` when it is the folder, or a wildcard glob piece that reaches one under the path, as a
+// folder form (`.ssh/*`) or with a last segment that reaches a secret cut off (`.ssh/id*`, `.ssh/**/*`). A glob word's
+// first brace group is expanded (`{.ssh,.aws}/*`).
+const grepFolder = () => {
+  if (!dir) return undefined;
+  const f = folderOf(dir);
+  if (f && (!globs.length || globs.some((g) => reaches(g, f)))) return f;
+  const pieces = field("glob").split(/\s+/).flatMap((w) => [w, ...expand(w)]).flatMap((w) => w.split(","));
+  const cut = (g) => Math.max(g.lastIndexOf("/"), g.lastIndexOf("\\"));
+  return pieces
+    .filter((g) => /[*?[]/.test(g) && !g.startsWith("!"))
+    .flatMap((g) => [`${dir}/${g}`, ...(cut(g) >= 0 && reaches(g.slice(cut(g) + 1), folderOf(`${dir}/${g.slice(0, cut(g))}`)) ? [`${dir}/${g.slice(0, cut(g))}`] : [])])
+    .map(folderOf)
+    .find(Boolean);
+};
 const KEY_SAFE = "Use it by name (`ssh -i`, `ssh-add`) without printing it; the public key is the `.pub` file.";
 const DOTENV_SAFE = "Read `.env.example` for the names it holds, or ask the user for the one value the work needs.";
 // RAW reads the raw text; SPLIT judges the command by its shell words, and runs after every RAW rule (every rule
@@ -644,7 +779,7 @@ const RAW = [
 ];
 const SPLIT = [
   // A private ssh key is named without being printed (`ssh -i`, `ssh-add`, `chmod`), so only a read verb denies.
-  [readOf(SSH_KEY), "a private ssh key", "local", , KEY_SAFE],
+  [readOf((w) => SSH_KEY(w) || (!w.startsWith("!") && SSH_KEY(w, KEY_GLOB))), "a private ssh key", "local", , KEY_SAFE],
   [readOf(DOTENV), "a .env file", "local", , DOTENV_SAFE],
   [{ test: (c) => segs(c).some(dumps) }, "the whole environment", "local", , ENV_SAFE],
 ];
@@ -675,11 +810,12 @@ try {
   const hit = (rules, s, t = s) => (s ? rules.find(([re, , , kind]) => re.test(kind === "cmd" ? t : s)) : undefined);
   // Every RAW rule, on the command, the code and each locator, before the split of the command.
   const said = hit(RAW, cmd, text) ?? hit(RAW, code);
-  const rule = said ?? locs.reduce((found, l) => found ?? hit(LOCAL ? PATH_RULES : LOCATOR_RULES, l), undefined) ?? hit(SPLIT, shell);
+  const rule = said ?? locs.reduce((found, l) => found ?? hit(LOCAL ? PATH_RULES : LOCATOR_RULES, l), undefined) ?? hit(SPLIT, raw);
+  const folder = rule ? undefined : TOOL === "Grep" ? grepFolder() : !FILE_KEYS && raw ? searched(raw) : undefined;
   if (rule) {
     const [, what, surface, , safe] = rule;
     emitDeny(`${denyText(what, surface, safe)}${said ? ` ${NAMED}` : ""}`);
-  }
+  } else if (folder) emitDeny(denyText(`a search of the \`${folder}\` folder`, "local"));
 } catch {
   process.exit(0);
 }

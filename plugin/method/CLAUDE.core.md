@@ -14,15 +14,33 @@
 > `{visual-tool}` (where visual work goes) · `{artifacts}` (claude.ai
 > artifacts, never made by default: `offer` = the agent may suggest one; `ask` = the agent may ask whether one would
 > help, never suggest unprompted; `request-only` = only on the user's explicit request; an explicit request is
-> always allowed, with synthetic data only). An unbound value is asked once, before the first output, and recorded in the project's rules.
+> always allowed, with synthetic data only) · `{rules-file}` (the always-loaded project rules, such as `CLAUDE.md`).
+> The playbooks and the plugin's skills use these too. An unbound value is asked once, before the first output, and
+> recorded in the project's rules.
 > Canonical rules live HERE; the project `CLAUDE.md` adds the stack, ports, ids, and stack-specific gates.
 >
-> **Scope (read once).** This core assumes a Claude-Code-class AI runtime and a `{tracker}` with its own
-> state model. **Harness-specific** mechanisms (hooks, slash-commands, memory frontmatter) and
-> **tracker-specific** idioms (a PR-merge gate, board columns, native work↔change links) are NAMED in the
-> project `CLAUDE.md` — the core states the portable principle, the project its instantiation. The
+> **Scope (read once).** This core is written for Claude Code and names its mechanisms (hooks, slash commands,
+> the Agent tool) directly. It assumes a `{tracker}` with its own state model; **tracker-specific** idioms (a
+> PR-merge gate, board columns, native work↔change links) are named in the project `CLAUDE.md`. The
 > **stack is irrelevant** to everything here. **If BMad is installed**, it is the **workflow foundation** (§BMad-first);
 > a project on a different workflow substitutes its own routing but keeps the routing *principle*.
+
+## Glossary
+
+- **Context:** one session or one sub-agent, or the one object an approval named (a branch, a PR, a release). A
+  compaction keeps the same context. A new session, a sub-agent or another object is a new one.
+- **Gate:** a check or a question that must pass before the next step. A **gated go/skip** is a step the user
+  answers each time: a commit, a push, opening or merging a PR, and a release. The one exception is the local commit
+  of a BMad build (§Operating principles).
+- **Trivium:** a change too small to need a plan, such as one label, one string or an obvious one-line fix.
+- **Lens:** one angle of a review (correctness, security, edge cases, prose), run by its own agent or pass.
+- **Altitude, delete-pass:** the size of a solution against its need (§Proportionality). The delete-pass is the
+  review step that asks what code, abstraction or dependency can go (`/ensemble:altitude-review`).
+- **Orphan:** code, a file or an entry that your own change left unused.
+- **SoT:** source of truth, the one store that owns a fact (§Single status source of truth). **Dev-done ⇒ Done:**
+  an item closes when its change ships, not when a later deploy step runs.
+- **DoR, DoD:** Definition of Ready and Definition of Done, the entry and exit gates of a piece of work.
+- **ADR-lite:** a decision record of a few lines: decision · context · consequence (§Decision log).
 
 ## Operating principles
 
@@ -35,10 +53,13 @@
   acceptable, and a single-choice frame silently loses that. But when the next step is the obvious/recommended one
   (continue to the next queued item, apply the conventional default), **just do it and
   announce it** ("doing X next — say stop to redirect") instead of asking. Reserve these questions
-  for scope, risk, and design forks — over-asking on every step makes the loop long.
+  for scope, risk, and design forks — over-asking on every step makes the loop long. **A gated go/skip is always
+  asked, never assumed:** a commit, a push, opening or merging a PR, and a release. One exception: a BMad build has
+  the yes for its own local commit (`bmad-build` at step 5 or in its one-shot route; `bmad-build-auto` where the
+  project allows unattended work; the `bmad-v7-routing` playbook), but its push still asks.
 - **Ask before irreversible / outward-facing actions** (repo/branch create-delete, sending,
   schema/auth changes, dependency add/upgrade). Approval in one context doesn't extend to the
-  next. When requirements are ambiguous, stop and ask — never guess. **Confirm before publishing
+  next: a new session, a sub-agent or another object is a new context, and a compaction is not (§Glossary). When requirements are ambiguous, stop and ask — never guess. **Confirm before publishing
   accumulated work** (opening or merging a PR, a release) and batch it into coherent change-sets; keep it to
   **one ship decision**, and confirm a merge especially for a HIGH-risk diff
   (data/auth/security/migration/data-egress). Status in the `{tracker}` stays current —
@@ -69,17 +90,17 @@
 - **Run long waits in the background — don't block the turn.** Start anything long-running
   (CI watches, builds, polls for external state) asynchronously — background execution, a
   non-blocking poll, or a scheduled wake — keep the conversation moving, and surface the
-  result when it lands. Reserve foreground waits for short, must-complete-now checks. (The
-  concrete mechanism is harness-specific; the project `CLAUDE.md` names the tool.)
+  result when it lands. Reserve foreground waits for short, must-complete-now checks. (In Claude Code:
+  `run_in_background` on a shell command or a sub-agent, the Monitor tool for a condition, `/loop` for a poll.)
 - **Model/effort ∝ task complexity — don't burn the top model on bulk.** Delegate mechanical,
   bulk, or read-only work (broad searches, log/board/status scans, file inventories, simple
-  audits, summarization) to a **cheaper-model sub-agent** where the harness supports it, and dial
+  audits, summarization) to a **cheaper-model sub-agent**, and dial
   its reasoning effort down; reserve the expensive session model (and high effort) for judgment,
   design, risk, and synthesis. The verbose intermediate work then stays out of the main context —
   only the conclusion returns. This is §Proportionality applied to compute: scale the model to
   the task, don't run the top tier on a status glance. (Calibrate — a too-cheap model on a judgment
-  call loses nuance; the safety gates are not where you economize. Concrete mechanism — sub-agent
-  model selection, effort levels — is harness-specific; the project `CLAUDE.md` names it.)
+  call loses nuance; the safety gates are not where you economize. The mechanism is the Agent tool's `model` and
+  `effort` parameters, below.)
   **The concrete split.** Planning and design sub-agents, risky implementation (security, auth, tenancy, schema,
   data egress, teammate-facing) and code review take
   `opus`, the reviewer a fresh agent without the author's context; mechanical builds a mid tier; bulk
@@ -116,6 +137,43 @@
   approval (§Ask before irreversible). A message relayed through another session, machine or account carries no secret, health data
   or internal address.
 
+## Delegation
+
+A sub-agent buys a clean context, parallel work and an independent pair of eyes. It does not give a better answer to
+the same task on the same model, and it first has to gather context the parent already holds
+(code.claude.com/docs/en/best-practices). Delegate for those reasons. Keep a true trivium, and work that needs
+turn-by-turn iteration with the user, inline: there a sub-agent only adds round-trips and loses the nuance. Spin up
+agents in parallel where multiple perspectives help; the `parallel-agents` playbook says when. Four rules travel with
+every dispatch, or "fresh context" becomes *ignorant context*:
+
+- **Brief the DELTA, not the house.** What a sub-agent loads (code.claude.com/docs/en/sub-agents): a general-purpose
+  or custom agent gets the `CLAUDE.md` files with their imports and every rule file WITHOUT `paths:` frontmatter;
+  `Explore`, `Plan` and `web-fetch` skip them. A path-scoped rule (one WITH `paths:`) loads only once the agent
+  works with a matching file (the `SubagentStart` hook below names these rules at the start), and no
+  sub-agent gets a memory topic body. The docs say the main session's memory index is not loaded either, but a
+  sub-agent has been seen with it, so write the brief to work both ways. A SessionStart hook's text reaches no
+  sub-agent, so the plugin's `SubagentStart` hook gives every sub-agent but a `fork` (which keeps its parent's
+  context) the hot core of the profile and the method folder, and names the missing pieces from disk.
+  So the brief carries only what the agent CANNOT have: the task + acceptance criteria, today's `file:line`
+  anchors, the access constraints, the decisions already closed, the binding topic file or rule BY NAME — and
+  **what is NOT the agent's job**, because in a fresh context a harness message AND a standing rule both read as an
+  assignment. When a rule is narrowed for the task, quote the narrowed rule verbatim. A brief that re-pastes what
+  the agent already holds dilutes the task inside the ceremony.
+- **Serialize anything that builds.** Sub-agents share the parent's checkout and its build output
+  directory; two concurrent builds delete each other's freshly compiled artifacts and can fail while every
+  test reports green. Run one build-touching agent at a time, or isolate the second in its own worktree. A
+  design-only or read-only agent may run alongside one.
+- **Never delegate the user-facing approvals or the status sync.** Approval is the user's and does not
+  carry across contexts (§Ask before irreversible), so applying an irreversible change, committing, pushing and
+  offering a review stay with the parent; and the tracker and the single status source of truth
+  (§Single status source of truth) stay with the parent so two agents cannot fork its mirrors. Say so in the brief — an agent told
+  to "follow the flow" will otherwise do them faithfully.
+- **Route to an agent that exists.** Read the session's agent list before routing to a name: naming an absent
+  agent gives a silent no-route. Claude Code's built-ins are `general-purpose`, `Explore` (read-only search) and
+  `Plan`; there is no native `investigator`. The method ships no agents: for review use an independent reviewer
+  agent where the user has one, otherwise a fresh general agent with the review brief, and route other lenses to a
+  general-purpose agent carrying the lens in its brief. Don't re-ship a same-named duplicate.
+
 ## BMad-first
 
 > **If BMad is installed** (its skills are listed, or the project has `_bmad/`): **BMad on demand, asked first.** The routing below holds
@@ -144,54 +202,23 @@ written" to "commit?"); a dropped step is a defect to name and repair, not a sho
 non-trivial work. Route by name, then **hold that persona across turns** until the work-type actually
 shifts, rather than silently reverting to ad-hoc.
 
-**Run it in a TASK, not inline.** Dispatch each non-trivial work item to a **sub-agent**, and make
+**Run the chosen flow in a sub-agent, not inline.** Dispatch a chosen BMad flow to a **sub-agent**, and make
 **invoking the skill that agent's FIRST action** — not something the parent narrates afterwards. A fresh
 context loads the flow's body clean instead of competing with a long transcript, and the parent keeps its
-own context for the gates and the conversation with the user. The failure this prevents is subtle and does
+own context for the gates and the conversation with the user. That is all the sub-agent buys: the same task on
+the same model gives no better answer, and the independent review is what raises quality (§Delegation). The failure
+this prevents is subtle and does
 not look like a violation: when the user specifies a **mechanism** ("run it in a sub-agent", "fan this
 out"), that names the *parallelisation*, never an exemption from the route — and matching one rule feels
 enough like compliance to stop the search for the other. Nothing machine-checks a skipped route; the
-end-of-turn gates run lint/types/tests, and every one of them is green on ad-hoc work.
-
-Three conditions travel with the dispatch, or "fresh context" becomes *ignorant context*:
-
-- **Brief the DELTA, not the house.** A `general-purpose` sub-agent inherits the `CLAUDE.md` files with their
-  imports, every rule file WITHOUT `paths:` frontmatter, and the memory index — but no memory topic
-  body, and a path-scoped rule (one WITH `paths:`) is only named. A SessionStart hook's text reaches no sub-agent,
-  and an `Explore` one gets no `CLAUDE.md` body (measured 2026-11-18; a `Plan` one got none and a custom agent got
-  it on 2026-11-24, n = 1), so the `SubagentStart` hook gives every sub-agent the hot core of the profile and the
-  method folder, but a `fork`, which keeps its parent's copy (measured 2026-11-24); the BMad half stays with the
-  dispatcher. Brief what they still miss. Measured both ways
-  by probing dispatched agents for verbatim quotes: 2026-09-08 on path-scoped rules (bodies absent), 2026-09-11 on
-  unconditional ones (bodies present, topic body absent). A `SubagentStart` hook can name the missing pieces from disk. A
-  brief that re-pastes what the agent already holds dilutes the task inside the ceremony. Re-measure if the
-  harness changes.
-  So the brief carries only what the agent CANNOT have: the task + acceptance criteria, today's `file:line`
-  anchors, the access constraints, the decisions already closed — and **what is NOT the agent's job**,
-  because in a fresh context a harness message AND a standing rule both read as an assignment.
-- **Serialize anything that builds.** Sub-agents share the parent's checkout and its build output
-  directory; two concurrent builds delete each other's freshly compiled artifacts and can fail while every
-  test reports green. Run one build-touching agent at a time, or isolate the second in its own worktree. A
-  design-only or read-only agent may run alongside one.
-- **Never delegate the user-facing approvals or the status-SoT sync.** Approval is the user's and does not
-  carry across contexts (§Ask before irreversible), so applying an irreversible change, committing, pushing and offering a review
-  stay with the parent; and the single status source of truth (§Single status source of truth) stays with
-  the parent so two agents cannot fork its mirrors. Say so in the brief — an agent told to "follow the
-  flow" will otherwise do them faithfully.
-
-Exceptions are narrow: a true trivium, and work that needs turn-by-turn iteration with the user, where a
-sub-agent only adds round-trips and loses the nuance.
+end-of-turn gates run lint/types/tests, and every one of them is green on ad-hoc work. The dispatch follows
+the delegation rules (§Delegation), and the BMad half of the brief, the persona's history, comes from the dispatcher.
 
 - **Agents by role:** analyst (research/requirements) · PM (PRD) · architect (data-model /
   migrations / system design / any hard gate — design vocabulary + the deletion/seam heuristics live in the
-  `codebase-design` playbook) · UX (UI + product copy) · dev (implementation).
-  **Do not assume a named
-  sub-agent exists — enumerate what the harness actually offers.** The method ships no agents. For review use an
-  independent reviewer agent where the operator has one, otherwise a fresh
-  general agent with the review brief; there is no native `investigator` agent. Read the
-  available agent types, then route to one of those or to a general-purpose agent carrying the lens in its
-  brief — and don't re-ship a same-named duplicate. **Ship only the remaining load-bearing roles as native
-  agent files** (the harness's agent dir, e.g. `.claude/agents/`) with role-scoped tools — read-only for
+  `codebase-design` playbook) · UX (UI + product copy) · dev (implementation). Route each to an agent that exists
+  (§Delegation). **Ship only the remaining load-bearing roles as native
+  agent files** (`.claude/agents/`) with role-scoped tools — read-only for
   analyst/PM/architect/reviewer, edit/write only for dev (see the parallel-agents playbook).
 - **Module stance:** keep the **wired** core flow; treat rich-but-situational modules as
   **deliberate-use** (document *when* to reach for each, so they're used not idle); keep any
@@ -199,13 +226,12 @@ sub-agent only adds round-trips and loses the nuance.
   sensitive data); **remove** true duplicates/superseded skills. Removal is reversible (a
   reinstall re-offers them) — a deliberate choice, not a one-way door.
 - **Centralize cross-cutting agent rules in the ONE channel the harness auto-loads** — the project's
-  always-loaded instructions (`AGENTS.md` / `CLAUDE.md`), which sub-agents inherit too — not scattered
+  always-loaded instructions (`AGENTS.md` / `CLAUDE.md`), which general-purpose and custom sub-agents load too — not scattered
   per-skill. A framework's own context file is not that channel by default. BMad 7.1 is the exception:
   `bmad-project-context` writes an `AGENTS.md` block; where a `CLAUDE.md` exists, import it there (`@AGENTS.md`).
   **Verify the channel actually
   resolves** before relying on it (a glob through a symlinked dir may silently match nothing). Sub-agents
   otherwise drift from convention (see §Memory).
-- Spin up agents in parallel where multiple perspectives help.
 
 ## Definition of Ready (before non-trivial work starts)
 
@@ -215,7 +241,7 @@ done-condition), the **risk tier** assessed (which gates this change will need �
 and a **test plan** sketched (what will prove it works — which tests / E2E). **For AI-implemented work,
 lock the spec as tests:** write the acceptance criteria as *failing executable tests before*
 implementation and treat them as read-only — the agent turns them green without editing them (this
-directly blocks the delete-the-failing-test reward-hack; the DoD gate's opt-in tamper check backs it). A
+directly blocks the delete-the-failing-test reward-hack; the DoD gate's test-weaken check backs it). A
 trivium skips this. **Clarify the unknowns, then check coverage:** surface and resolve open questions
 (NEEDS-CLARIFICATION) before planning rather than guessing; for a genuine feature, a quick
 requirement→task coverage pass (a read-only agent such as `Explore`) catches gaps and duplication before code.
@@ -229,9 +255,12 @@ else — a one-line AC + risk note for a small fix, a fuller spec for a genuine 
   run without a pipe or use pipefail/PIPESTATUS.
 - **The DoD gate is enforced, not honor-system.** A `Stop`/`SubagentStop` hook re-runs the declared
   `checks` (§Canonical tooling contract) from a clean execution — **outcome-based**, never trusting a
-  "tests pass" self-report — and (opt-in, `ENSEMBLE_DOD_TEST_SHRINK=on`) flags **test-file tampering**
-  (a test file that net-shrank in the uncommitted diff, the canonical reward-hack; `ENSEMBLE_DOD_TEST_WEAKEN=on`
-  adds removed or changed assertions, new skips, suppressions and changed `checks`); a red gate blocks the turn from ending. It fires once
+  "tests pass" self-report — and flags **weakened tests**, the canonical reward-hack: a new skip or focus marker
+  (`.skip(`, `.only(`, `fit(`), a new lint or type suppression, an assertion removed or changed, a test file moved out
+  of the test paths, or a changed `checks` entry, measured from the commit the turn started from (a finding already
+  there at the turn's start does not count). The test-weaken check
+  is on by default (`ENSEMBLE_DOD_TEST_WEAKEN=off` turns it off); if a finding is right, tell the user why, then
+  acknowledge it with the one command the block shows. A red gate blocks the turn from ending. It fires once
   per stop episode and fails silent (a broken gate never traps the turn) — it forces the red state into
   view without owning the work.
 - **Data access default-DENY + a coverage gate.** Every data store denies by default; run the
@@ -245,7 +274,9 @@ else — a one-line AC + risk note for a small fix, a fuller spec for a genuine 
   (data/auth/security), ask whether to run code-review (run vs skip, with rationale: diff size
   + risk surface); trivial/low-risk may skip **without asking** (just note it and proceed — don't
   ask for a label/config/test-only diff). Don't double-gate: a single ship decision,
-  not a separate review ask AND a merge ask. A pre-push hook is the forcing function;
+  not a separate review ask AND a merge ask. The `command-check` hook's reminder part (off by default,
+  `ENSEMBLE_COMMAND_CHECK=all`) can surface the ask right after a push of a `feature/` or `fix/` branch, or after a
+  PR create or merge. The command has already run by then;
   the ask is yours to raise only when the diff is genuinely risky. Code-review checks
   *code*, not domain correctness. Every review of a risky diff runs the altitude delete-pass
   (`/ensemble:altitude-review`: what code, abstraction or dependency can go). When the diff touches auth, permissions,
@@ -253,8 +284,10 @@ else — a one-line AC + risk note for a small fix, a fuller spec for a genuine 
   briefed with the `/security-review` checklist runs a security lens in parallel; its findings join the same review
   and are triaged with the rest. Check each finding against the code before applying it (§Verification
   discipline). When one item of a batch is unclear, settle it before starting any of them, because the items may be
-  linked: ask the operator; a sub-agent returns the question to its dispatcher; an unattended run stops or defers as
-  its workflow says and names the open question. Cut the reviewed diff from the commit the work started from,
+  linked; this overrides the cheap/expensive split (§Verification discipline). Ask the operator; a routed workflow
+  that triages the batch itself defers the unclear item and names it; a sub-agent returns the question to its
+  dispatcher; an unattended run stops (or defers, where its workflow says so) and names the open question. Cut the
+  reviewed diff from the commit the work started from,
   recorded before the build (after a rebase, the merge-base with the target branch); never use `HEAD~1`, which drops
   every commit but the last (these three after github.com/obra/superpowers). The round that applies review findings is the likeliest source of new
   defects: review it too. A review brief closes only the operator's decisions; the implementer's own choices stay
@@ -265,9 +298,14 @@ else — a one-line AC + risk note for a small fix, a fuller spec for a genuine 
   feed every dismissed finding back into the recurring-findings checklist. A local, privacy-preserving CLI reviewer
   on the uncommitted diff can back that pass: opt-in per project and under the same noise budget; on a
   privacy-first project the diff never goes through a cloud or account-bound service.
-- **Record what ran, and log a one-line rationale for any skipped gate.** The commit body carries a short
-  verification record (a PR may repeat it): the checks that ran with their counts, whether a review ran, and what the
-  live probe showed, with no secret, internal address or operator path (after github.com/garrytan/gstack). Whenever you skip a gate
+- **A person decides whether a new safety check gets looser.** If the diff adds a safety check and a review proposes
+  a fix that loosens it, do not apply that fix automatically. In the finding, say what the looser check would let
+  through, and leave the decision to a person. An unattended or routed run leaves that fix unapplied and names it in
+  its report. A fix that makes the check stricter needs no such stop.
+  Inspired by compound-engineering (`github.com/EveryInc/compound-engineering-plugin`, MIT License).
+- **Record what ran, and log a one-line rationale for any skipped gate.** The commit that closes a piece of work
+  carries a short verification record in its body (a PR may repeat it): the checks that ran with their counts,
+  whether a review ran, and what the live probe showed, with no secret, internal address or operator path (after github.com/garrytan/gstack). Whenever you skip a gate
   (code-review, E2E, an architect/design pass, a coverage check) on a low-risk diff, state the reason in one line
   ("skipping review — config-only diff"). A skipped gate with a recorded rationale is auditable; a
   silently skipped one reads later as coverage that happened when it didn't.
@@ -311,7 +349,7 @@ else — a one-line AC + risk note for a small fix, a fuller spec for a genuine 
 - **For a user-facing surface, gate accessibility + a performance/bundle budget** alongside
   correctness/security (cheap to fold into the E2E; an agent skips them unless gated).
 - **AI-output provenance.** Verify agent-generated code isn't a verbatim copy of an incompatible-licensed
-  source, and honor any required AI-disclosure — a single operator carries the legal exposure alone.
+  source, and honor any required AI-disclosure — whoever ships the code carries the legal exposure.
 
 ## Schema & data evolution
 
@@ -322,18 +360,15 @@ behind the usual gate. Keep data-minimisation throughout (collect and return onl
 
 ## Decision log (ADR-lite)
 
-For a load-bearing decision — such as an architecture choice, a convention, a tech selection, or a
-trade-off someone will later ask "why did we do it this way?" about — record a lightweight ADR:
-**decision · context · consequence**, a few lines, not a document. Keep them where the project keeps
-durable knowledge (a memory topic file or a `docs/decisions/` dir). The point is a durable, greppable
-*why*, so a future session doesn't relitigate a settled choice — or silently reverse it. Scale to the
-weight: a load-bearing decision, one that is hard to reverse, surprising without its context and the result of a
-real trade-off, gets an ADR. Short of that, the commit body's decision · context · consequence is enough. A rule's
-relocated history always goes to the decision log (below), and existing entries stay.
+One rule for every code decision: its *why* goes in the **commit body** as **decision · context · consequence**, with
+the rejected alternative in one line. A decision that is **hard to reverse, surprising without its context and the
+result of a real trade-off** (all three) also gets a lightweight ADR of the same three parts, a few lines, in the
+project's decision folder (such as `docs/decisions/`) or a memory topic file. The point is a durable, greppable
+*why*, so a future session doesn't relitigate a settled choice — or silently reverse it. A rule's relocated history
+always goes to the decision log (below), and existing entries stay.
 
 **Never bury a decision in a tracker/PR comment** — a comment isn't greppable, isn't in git history,
-and is lost to a future session. A scope/defer/cancel decision goes in the **work-item body**; a code
-decision's *why* goes in the **commit body**, which also names the rejected alternative in one line. And **never park code in a comment** — a draft that must
+and is lost to a future session. A scope/defer/cancel decision goes in the **work-item body**. And **never park code in a comment** — a draft that must
 survive goes to a versioned (inactive) file, not a comment thread.
 
 **Keep the always-loaded rule files imperative — provenance goes to the decision log, not inline.** The
@@ -382,8 +417,8 @@ consequential (a claimed bug, a risky design, a migration, data/auth/security, d
 **verify adversarially** — independent skeptics, or distinct lenses (correctness / security /
 does-it-reproduce) rather than a single confirmation pass — and run the review in a **fresh context**
 (**author ≠ verifier**: a separate reviewer sees only the diff + spec,
-not the authoring chain-of-thought; self-review carries the original wrong assumption forward, and for a
-single operator this is a context boundary, not extra headcount); for a small / low-risk / well-understood
+not the authoring chain-of-thought; self-review carries the original wrong assumption forward, and a fresh
+agent gives that boundary without a second person); for a small / low-risk / well-understood
 change the standard DoD gates (lint + typecheck + tests, a focused E2E) are enough — don't spin up a
 multi-lens panel on a label swap. Prefer evidence (a failing test, a `file:line`) over assertion.
 And **verify before ceremony**: before treating a file or step as load-bearing, confirm something
@@ -418,12 +453,10 @@ interrupts more than it saves.)
 - **Shrink.** Say a thing once, where it is read; cut before you add. A comment gives the why the code cannot show,
   never a recap of the next line; no preamble, summary, hedge or adjective without a number.
 - **Validate.** Every factual sentence traces to a `file:line`, a command and its output, a source, or the user's own
-  words; otherwise it goes out or is marked unverified. Prose beside changed code is re-checked in the same diff: a
-  Dockerfile comment said the package managers were gone while one stayed. A ratio names its denominator (comment
+  words; otherwise it goes out or is marked unverified. Prose beside changed code is re-checked in the same diff. A ratio names its denominator (comment
   mass is comment ÷ code).
 - **Memory too.** The same test applies to memory entries, so recall stays small and true: a superseded fact is fixed
-  in place or folded into its successor; a file is removed only under the project's deletion rule. Data point: a
-  claim inventory finds false statements, while shrinking saves only about 3-8% (one project's measurement).
+  in place or folded into its successor; a file is removed only under the project's deletion rule.
 - **No tooling names in the work.** No agent, skill or plugin names of the tooling that produced the change in
   code, tests or commits; state the limit and the upgrade path instead.
 - **Plain English for readers.** English text a user reads (READMEs, SKILL descriptions, CHANGELOG, release notes,
@@ -463,12 +496,12 @@ scope/AC) so the closed record is truthful. "Shipped as specced" needs no edit; 
 
 ## Release, rollback & operability
 
-The DoD ends at "shipped"; a single operator's worst hour is the one *after*. Keep these ready:
+The DoD ends at "shipped"; the worst hour is often the one *after*. Keep these ready:
 - **A rollback path before you need it.** Know how to undo a bad release fast — a revert/redeploy
   runbook and, for a risky surface, a feature flag (kill-switch) — *before* shipping. An irreversible
   deploy with no off-switch is the failure to design out.
 - **Signal that it broke at all.** Proactive error-tracking/alerting + a health/SLO signal for a live
-  system — "diagnose before fixing" assumes you already know something broke, and for a single operator
+  system — "diagnose before fixing" assumes you already know something broke, and with no one watching
   detection is the gap. Keep a lightweight incident path (what to check, in what order).
 - **A spend/runaway ceiling.** Put a hard cost / token / rate-limit budget on unattended agent loops and
   paid APIs/infra — a background loop or retry storm burns real money with no one watching
@@ -546,12 +579,8 @@ commit messages or PR text,** unless the project's rules decide otherwise (a pro
   first, then only the topic/log file(s) relevant to the task at hand — never cold-read the whole
   memory corpus. (The project `CLAUDE.md` adds its own start steps on top — e.g. an environment /
   health probe and a status-board glance — but the memory-recall order is the same everywhere.)
-- **Sub-agents inherit the memory index but no topic body** — measured 2026-09-11 by probing a dispatched
-  agent for verbatim quotes (and a path-scoped rule arrives only by name, 2026-09-08). Give each agent the
-  task + acceptance criteria, today's `file:line` anchors and any access constraint (e.g. an MCP-only
-  tracker); NAME the topic file or rule that binds rather than quoting it. Re-measure if the harness changes.
-  When a rule is narrowed for a task, quote the narrowed rule verbatim in the brief; naming the topic file is not
-  enough.
+- **A sub-agent gets no memory topic body**, and can lack the memory index too: name the topic file that binds in
+  its brief, and quote a rule narrowed for the task (§Delegation).
 - **History leaves the index, the file stays.** A closed or superseded memory leaves the index for a history hub
   (one line and a link per entry); memory points at a version source (e.g. a `VERSION` file) instead of copying the
   number.
@@ -594,7 +623,7 @@ playbook.
 
 ## Security posture
 
-Beyond "don't log secrets" (§Quality gates), a single operator running an agent that installs deps,
+Beyond "don't log secrets" (§Quality gates), anyone running an agent that installs deps,
 fetches the web, and calls MCP servers needs these standing defenses:
 - **Secrets lifecycle, not just non-logging.** Keep secrets in env/vault separated from code; run a
   secret scanner as a pre-commit/pre-push git hook so a committed key is caught before it leaves the
@@ -626,18 +655,16 @@ machine-readably, so guessing stops and enforcement is deterministic.
 
 - **One contract, two enforcers.** The project lists its blessed search/file tools (prefer the
   faster, ignore-aware ones), its package manager, and its **checks** (lint / typecheck / test
-  commands) in a machine-readable contract (the harness file is named in the project `CLAUDE.md`,
-  e.g. `.claude/commands.json`); humans read the same summary in `CLAUDE.md`. A **PreToolUse** hook
-  reads it to **redirect** a non-canonical call to the blessed one, or **deny** it with the canonical
+  commands) in a machine-readable contract, `.claude/commands.json`; humans read the same summary in `CLAUDE.md`.
+  The **PreToolUse** hook `command-check` reads it and **denies** a non-canonical call with the canonical
   replacement in the reason; the **DoD gate** (§Quality gates) reads the same `checks`.
-- **Deny/redirect, never exit-2 or `ask`.** An exit-code-2 block tends to make the model *stop*
-  rather than retry. Enforcement hooks therefore use a
-  clean **redirect (allow + rewritten input)** or **deny + reason** only — the reason names the fix so
-  the next call is right. Only enforce a redirect/deny when the replacement tool is actually present
+- **Deny with a reason, never exit-2 or `ask`.** An exit-code-2 block tends to make the model *stop*
+  rather than retry. The enforcement hook therefore denies with a reason that names the fix, so the next call is
+  right; it never rewrites the call's input. It denies only when the replacement tool is actually present
   (never block the sole available tool).
 - **Remove the friction that breeds workarounds.** Auto-approve the blessed safe commands so the
   agent never routes around a permission prompt (§Permission posture) — the allowlist is the carrot,
-  the redirect hook the stick. A failed call gets a **canonical, bounded recovery** (a known fix +
+  the deny hook the stick. A failed call gets a **canonical, bounded recovery** (a known fix +
   retry), not improvisation.
 
 ## Rule layering & context economy

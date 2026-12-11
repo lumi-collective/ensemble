@@ -8,7 +8,7 @@ body:
       description: "The name after `ensemble` at the start of the message: `dod-gate` in `ensemble dod-gate: …`."
       options:
         - bmad-skill-residue
-        - code-review-reminder
+        - command-check
         - dod-gate
         - format-on-edit
         - memory-capture
@@ -19,7 +19,6 @@ body:
         - refs-check
         - secret-guard
         - subagent-brief
-        - tool-contract
         - I do not know
     validations:
       required: true

@@ -16,16 +16,19 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, opendirSync, openSync, lutimesSync, readdirSync, readSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, posix, relative, sep } from "node:path";
-import { emitAdditionalContext, emitDeny, exitDrained, findMethodDir, PLAYBOOK_LIST, playbookHintsSetting } from "./_hook-io.mjs";
+import { emitAdditionalContext, emitDeny, exitDrained, findMethodDir, PLAYBOOK_LIST, playbookHintsSetting, readPayload } from "./_hook-io.mjs";
 import { firstInSession, resolveProjectRoot } from "./_resolve.mjs";
 
 if (playbookHintsSetting() === "off") await exitDrained();
 
 const IN = " in the method folder";
-// Each hint asks for the read before the change: a bare pointer to a playbook is opened rarely.
+// Each hint asks for the read before the change: a bare pointer to a playbook is opened rarely. A hint arrives beside
+// the tool's result, so the dependency text (an install) and the GitHub text (a GitHub write) also ask to check what
+// was just done. The plain-english text after `gh release create|edit` and the parallel-agents text after
+// `git worktree add` ask only for the read.
 const TEXT = {
-  "dependency-versions": `This touches a dependency (a manifest, a lockfile or an install command): read playbook \`dependency-versions\`${IN} before you add or upgrade one.`,
-  "github-usage": `This touches GitHub (a pull request, a release, a workflow run, an API write or a file under \`.github/\`): read playbook \`github-usage\`${IN} before you go on.`,
+  "dependency-versions": `This touches a dependency (a manifest, a lockfile or an install command): read playbook \`dependency-versions\`${IN} before you add or upgrade one, and check any dependency just added against it.`,
+  "github-usage": `This touches GitHub (a pull request, a release, a workflow run, an API write or a file under \`.github/\`): read playbook \`github-usage\`${IN} before you change a file under \`.github/\` or write to GitHub, and check any change or write just made against it.`,
   "parallel-agents": `Two or more agents or worktrees work at once here: read playbook \`parallel-agents\`${IN} before you go on.`,
   "plain-english":
     `This is English text a user reads (a README, a CHANGELOG, a SKILL.md, docs or release notes): read playbook \`plain-english\`${IN} before you write it. ` +
@@ -55,18 +58,7 @@ const DEP_FILES = new Set([
 ]);
 const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit"]);
 
-let payload;
-try {
-  const raw = await new Promise((res) => {
-    let b = "";
-    process.stdin.on("data", (c) => (b += c));
-    process.stdin.on("end", () => res(b));
-    process.stdin.on("error", () => res(b));
-  });
-  payload = JSON.parse(raw.replace(/^﻿/, "") || "{}");
-} catch {
-  process.exit(0);
-}
+const payload = await readPayload();
 
 // The harness sends string ids; any other type makes the call skipped (in the try below).
 const oddId = (v) => v !== undefined && v !== null && typeof v !== "string";
@@ -235,6 +227,12 @@ const INSTALL = {
 
 // Global flags that take a value, skipped with it when the subcommand is read (`gh -R o/r pr create`, `npm --prefix web install`).
 const VALUE_FLAGS = new Set(["-R", "--repo", "--prefix", "-C", "--dir", "--cwd", "--filter", "--directory", "--project"]);
+// The words that run the command after them, and per wrapper the letters of its options that take a value (a number
+// needs none: it is skipped as a number).
+const WRAPPERS = new Set(["sudo", "env", "command", "exec", "time", "nice", "nohup", "timeout", "xargs", "!", "then", "(", "{"]);
+const VALUED = { sudo: "ughpCD", env: "uCP", timeout: "s", xargs: "IJdEa" };
+// A cluster with a digit flag whose valued letter takes the next word: xargs's plain flags (GNU and BSD), `-0` among them.
+const DIGIT_CLUSTER = { xargs: new RegExp(`^-[0oprtx]*0[0oprtx]*[${VALUED.xargs}]$`) };
 
 // The playbooks a shell command (Bash or PowerShell) calls for, and the subset that comes from a write command.
 // shortcut: a word split on blanks and separators after quoted strings are flattened, so a heredoc body still reads as
@@ -256,9 +254,24 @@ function commandBooks(cmd) {
   const flat = cmd.replace(/'[^']*'|"(?:[^"\\]|\\[\s\S]?)*(?:"|$)/g, (q) => q.slice(1, q.length > 1 && q.endsWith(q[0]) ? -1 : undefined).replace(/[\s;|&]/g, "_"));
   for (const seg of flat.split(/&&|\|\||[;|&\n]/)) {
     const words = seg.trim().split(/\s+/).filter(Boolean);
-    // Past the leading VAR= and wrapper words by index: shifting each off would copy the array every time.
+    // Past the leading VAR= and wrapper words by index: shifting each off would copy the array every time. A wrapper's
+    // options and numbers go with it (`sudo -E`, `nice -n 5`, `timeout 60`), and so does the next word when an option's
+    // first letter that takes a value is its cluster's last (`sudo -u x`, `timeout -s KILL`; `sudo -ubackup` holds its
+    // value), as getopt and secret-guard's commandAt() read them. A digit is read only where it is a plain flag: xargs's
+    // `-0`, before only plain flags and a valued letter that ends the cluster (`xargs -0I {}`); any other digit may be
+    // part of a value (`sudo -T2h`).
     let k = 0;
-    while (k < words.length && (/^[A-Za-z_]\w*=/.test(words[k]) || ["sudo", "command", "exec", "time", "env", "(", "{"].includes(words[k]))) k++;
+    for (; k < words.length; k++) {
+      if (/^[A-Za-z_]\w*=/.test(words[k])) continue;
+      if (!WRAPPERS.has(words[k])) break;
+      const w = words[k];
+      const valued = VALUED[w];
+      while (k + 1 < words.length && /^(-|\d)/.test(words[k + 1])) {
+        k++;
+        const v = valued && /^-[a-zA-Z]+$/.test(words[k]) ? [...words[k].slice(1)].findIndex((l) => valued.includes(l)) : -1;
+        if ((v >= 0 && v === words[k].length - 2) || DIGIT_CLUSTER[w]?.test(words[k])) k++;
+      }
+    }
     if (k >= words.length) continue;
     let prog = words[k].replace(/^[({]+/, "").replace(/^.*[\\/]/, "").replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
     let args = words.slice(k + 1);
