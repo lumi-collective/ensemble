@@ -221,7 +221,7 @@ thresholds.
   - The agents folders: `.claude/agents/`, `~/.claude/agents/` and the installed plugins' `agents/`.
   - The names in `.claude/skills/` and `~/.claude/skills/`, and whether `_bmad/` exists.
   - For `model-guard`, the tail of the session transcript.
-  - For `dod-gate`, the size and time of the untracked files. With the test-weaken check on, it also reads the text of untracked regular test files, up to 1 MiB each and 16 MiB in all. It reads a changed regular file of up to 1 MiB when the file gains a new marker, one file at a time. When a test file loses an assertion line, it reads the base's version of that file, up to 1 MiB. It reads these at a turn end and when it makes a base record. It reads the project's `.claude/settings.json` and `.claude/settings.local.json` for their ensemble switches, and keeps their modes for the turn in the temp folder.
+  - For `dod-gate`, the size and time of the untracked files. With the test-weaken check on, it also reads the text of untracked regular test files, up to 1 MiB each and 16 MiB in all. It reads a changed regular file of up to 1 MiB when the file gains a new marker, one file at a time. When a test file loses an assertion line, it reads the base's version of that file, up to 1 MiB. It reads these at a turn end and when it makes a base record. At a turn end it reads last the untracked test files that the turn did not change. It reads them only to see moved lines, and they raise no finding. It reads the project's `.claude/settings.json` and `.claude/settings.local.json` for their ensemble switches, and keeps their modes for the turn in the temp folder.
   - For `refs-check`, after an edit to a rules file, that file and whether each path it cites exists. `~/` paths are included.
   - For `playbook-hints`, the names of the `specs/<name>/spec.md` files at the project root and one folder down. It also reads up to 8 KiB of each `spec.md`, for its `paths:` list.
 - Writes: the hooks write in the system temp folder, except for one file in the plugin's data folder.
@@ -229,7 +229,7 @@ thresholds.
     (`~/.claude/plugins/data/<id>/`). It holds the last version the update notice was given for. Claude Code keeps
     that folder across updates and deletes it when you uninstall the plugin from the last place it is installed.
   - `dod-gate` writes one stamp per working tree (`ensemble-dod-green-<id>`). It holds the hash of the state its checks last passed on, so an unchanged tree skips them.
-  - With the test-weaken check on, `dod-gate` writes a base record (`ensemble-dod-base-<id>`), one per session and working tree and one per sub-agent. It holds the HEAD commit at the turn's first message or at the sub-agent's start, the switch modes, and the codes of the findings already there then, with no line text. A stop that finds nothing removes it.
+  - With the test-weaken check on, `dod-gate` writes a base record (`ensemble-dod-base-<id>`), one per session and working tree and one per sub-agent. It holds the HEAD commit at the turn's first message or at the sub-agent's start, the switch modes, and the codes of the findings already there then, with no line text. A first record also holds a short id of each untracked test file, made from its name, size, modification time and change time. A stop that finds nothing removes it.
   - With the test-weaken check on, `dod-gate` writes one turn marker per session (`ensemble-dod-turn-<id>`) at the turn's first message. It holds the word `turn`. A turn end whose scan is whole and finds nothing removes it.
   - When you or Claude acknowledge a test-weaken finding, the command the block shows adds `ensemble.weakenAck` lines to the repository's `.git/config`. Remove them with `git config --local --unset-all ensemble.weakenAck`.
   - `dod-gate` writes the whole output of a failed check (`ensemble-dod-out-<id>-<check id>.log`). It writes one file per check and working tree. Only you can read it, and the block names it. It is emptied when the check passes, and the last run wins. It holds whatever the check printed, secrets included.
@@ -311,8 +311,8 @@ order. Auto-update does both. It is off by default for a marketplace like this o
 
 After an update, the first session gives the update notice once. A headless session (`claude -p`) counts too. You see
 one line with the versions and the path of the plugin's `CHANGELOG.md`. Claude gets the new version's
-section of it and tells you in a few lines what changes your work, the breaking changes first. In this release a
-fresh install also gives the notice once, because the release before it kept no record of the notice. The profile `off` turns the notice off and records nothing, so the next session in another profile gives
+section of it and tells you in a few lines what changes your work, the breaking changes first. A
+fresh install also gives the notice once, because releases before 0.7.0 kept no record of the notice. The profile `off` turns the notice off and records nothing, so the next session in another profile gives
 it. A resumed or forked session does not give it. If the plugin's data folder cannot be written, no notice shows, so
 it never repeats at every start.
 

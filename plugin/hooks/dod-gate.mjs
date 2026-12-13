@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // dod-gate.mjs — Stop / SubagentStop Definition-of-Done gate. At UserPromptSubmit and SubagentStart it only records
-// HEAD, the base its test-weaken check measures from, and the codes of the findings already there.
+// HEAD, the base its test-weaken check measures from, the codes of the findings already there and the ids of the
+// untracked test files (name, size, mtime, ctime): at the stop an unchanged one raises no finding.
 //
 // Converts the honor-system "lint + typecheck + tests green before done" into an ENFORCED gate:
 //   • OUTCOME-BASED: it re-runs the project's declared `checks` (.claude/commands.json) from a clean
@@ -177,6 +178,31 @@ function stateKey(dir, cfg) {
 
 const idOf = (s) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
+// An untracked test file's id in the record's list: the worktree, its name from the top, its size and its time, as
+// stateKey() counts them, and its ctime, which an edit that puts the time back (`touch -r`) still moves; null when it
+// is gone. The ctime covers every edit, so the mtime adds nothing but the parallel with stateKey().
+// shortcut: a metadata-only change (chmod, a new hard link) also moves the ctime, so the file's findings count as new
+// unless the record kept their codes; hash the content if that ever blocks real work.
+function fileId(cwd, top, f) {
+  try {
+    const s = statSync(join(top, f));
+    return idOf(`${cwd}\0${f}\0${s.size}\0${s.mtimeMs}\0${s.ctimeMs}`);
+  } catch {
+    return null;
+  }
+}
+
+// The ids of the untracked test files, named from the top as scanTree() names them, or null when git fails or runs
+// past `until`.
+function untrackedIds(cwd, until) {
+  const git = (...a) => spawnSync("git", a, { cwd, encoding: "utf8", timeout: Math.max(1, until - Date.now()), maxBuffer: 64 * 1024 * 1024, env: shellEnv() });
+  const top = git("rev-parse", "--show-toplevel");
+  if (top.status !== 0) return null;
+  const others = git("ls-files", "--others", "--exclude-standard", "--full-name", "-z");
+  if (others.status !== 0) return null;
+  return others.stdout.split("\0").filter((f) => TEST_PATH_RE.test(f)).map((f) => fileId(cwd, top.stdout.trim(), f)).filter(Boolean);
+}
+
 // A check's whole output, kept in the temp folder so the block can name it; null when it cannot be written (the block
 // goes out anyway). The green stamp takes the same path. Written to a new file of its own (O_EXCL: no planted link, FIFO or other user's
 // file is opened), for this user only, then renamed over the name: a rename replaces whatever was planted there without
@@ -266,8 +292,11 @@ function enclosing(lines, at) {
 
 // The test-weaken scan of the tree against `base`, all but the switch part (see the Stop below): `flag()` gets each
 // finding. `ran`: the diff ran. `whole`: no git call failed, timed out or overflowed, and the untracked files' 16 MiB
-// cap was not hit; only a whole scan may say which findings were already there.
-function scanTree(cwd, root, base, checks, left, flag) {
+// cap was not hit among the files read for findings; only a whole scan may say which findings were already there.
+// `listed`: the record's ids of the untracked test files at the turn's start (fileId()), or null. A listed file that is
+// unchanged is read after the others: at a stop (`flagListed` false) only to feed `added`, with no finding and no
+// effect of the cap on `whole`; at the record, for the codes, again with no effect of the cap.
+function scanTree(cwd, root, base, checks, left, flag, listed = null, flagListed = false) {
   let whole = true;
   // Past the deadline (the record's: the stop's left() never falls under 1 s) no git call starts and no loop goes on.
   const late = () => {
@@ -329,24 +358,37 @@ function scanTree(cwd, root, base, checks, left, flag) {
   const topDir = () => (top ??= git(cwd, ["rev-parse", "--show-toplevel"]).stdout?.trim() || cwd);
   // Named from the top as the diff names them, so a code holds when the file is staged.
   const others = git(cwd, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"], { maxBuffer: 64 * 1024 * 1024 });
+  const seen = new Set(); // the lines of the unchanged listed files, read at a stop for `added` only
   if (others.status === 0) {
     // Read as linesOf() reads, 16 MiB in all.
     let budget = 16 * 1024 * 1024;
-    for (const f of others.stdout.split("\0").filter((f) => TEST_PATH_RE.test(f))) {
+    const take = (size) => {
+      if (size > budget) return false;
+      budget -= size;
+      return true;
+    };
+    const names = others.stdout.split("\0").filter((f) => TEST_PATH_RE.test(f));
+    const unchanged = new Set(listed ? names.filter((f) => listed.has(fileId(cwd, topDir(), f))) : []);
+    for (const f of names) {
+      if (unchanged.has(f)) continue;
       if (late()) break;
-      const lines = linesOf(join(topDir(), f), (size) => {
-        if (size > budget) return false;
-        budget -= size;
-        return true;
-      });
+      const lines = linesOf(join(topDir(), f), take);
       if (lines === false) {
         whole = false;
         break; // the total cap: the files left are not read
       }
       lines?.forEach((line, i) => adds.push([f, line, i, lines]));
     }
+    for (const f of unchanged) {
+      if (late()) break;
+      const lines = linesOf(join(topDir(), f), take);
+      if (lines === false) break; // the cap among unchanged files: the files left are not read, the scan stays whole
+      if (flagListed) lines?.forEach((line, i) => adds.push([f, line, i, lines]));
+      else lines?.forEach((line) => seen.add(line.trim()));
+    }
   }
-  const added = new Set(adds.map(([, text]) => text.trim()));
+  const added = new Set(seen);
+  for (const [, text] of adds) added.add(text.trim());
   // A marker's code also names the test it marks, from the worktree's file (no line numbers: the code holds when lines
   // shift, when the change is committed, and in the next turn). A marker on a line of its own (an attribute, a
   // decorator, a comment) adds the lines below it down to the first that is none (four at most): the test's
@@ -430,7 +472,9 @@ const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // id-less records would share one name. The record's second line holds the switch files' modes then (modesOf()); its
 // third, the codes of the findings already there (keptCode(), one per finding, repeats kept), taken only when the record
 // is created, for a sub-agent's or the turn's first one (turnFile()), and only from a whole scan: the matching stop
-// does not block on them. A missing or cut third line means none are known.
+// does not block on them. A missing, empty or cut third line means none are known. The fourth, written for the same
+// first record before its scan, lists the untracked test files' ids (fileId()): at the stop an unchanged one raises no
+// finding. A missing, cut or garbled fourth line lists none.
 const baseFile = (cwd) => {
   const sub = event === "SubagentStart" || event === "SubagentStop";
   const id = sub ? payload?.agent_id : payload?.session_id;
@@ -467,15 +511,21 @@ if (event === "UserPromptSubmit" || event === "SubagentStart") {
       const head = spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd, encoding: "utf8", timeout: 3000, env: shellEnv() });
       const sha = head.status === 0 ? head.stdout.trim() : "";
       if (SHA.test(sha)) {
-        // The base first: a scan cut by the harness's timeout loses only the third line.
+        // The base first, then the list of untracked test files: a scan cut by the harness's timeout loses only the
+        // third line.
         const rec = `${sha}\n${JSON.stringify(modesOf(root))}`;
         stampAs(file, rec);
         if (FULL && first) {
           const deadline = Date.now() + RECORD_SCAN_MS;
+          // The list's git calls get 2 s of their own, so a short scan deadline still leaves the list; at the default
+          // deadline those 2 s count against the scan's 6, inside the 10 s timeout.
+          const ids = untrackedIds(cwd, Date.now() + 2000);
+          const list = ids ? `\n${JSON.stringify(ids)}` : "";
+          if (ids) stampAs(file, `${rec}\n${list}`);
           const codes = [];
           const cfg = readCommands({ root });
-          const { whole } = scanTree(cwd, root, sha, cfg && cfg.checks ? cfg.checks : {}, () => Math.max(1, deadline - Date.now()), (f, kind, text) => codes.push(keptCode(cwd, codeOf(f, kind, text))));
-          if (whole) stampAs(file, `${rec}\n${JSON.stringify(codes)}`);
+          const { whole } = scanTree(cwd, root, sha, cfg && cfg.checks ? cfg.checks : {}, () => Math.max(1, deadline - Date.now()), (f, kind, text) => codes.push(keptCode(cwd, codeOf(f, kind, text))), new Set(ids ?? []), true);
+          if (whole) stampAs(file, `${rec}\n${JSON.stringify(codes)}${list}`);
         }
       }
     }
@@ -521,7 +571,7 @@ try {
   const cwd = resolveWorkTree({ cwd: payload?.cwd, root });
   const stamp = join(tmpdir(), `ensemble-dod-green-${idOf(cwd)}`);
   const recordFile = SCAN ? baseFile(cwd) : null;
-  const [recordedLine = "", savedModes = "", savedCodes] = (recordFile ? readOwn(recordFile) : "").split("\n");
+  const [recordedLine = "", savedModes = "", savedCodes, savedIds] = (recordFile ? readOwn(recordFile) : "").split("\n");
   const recorded = recordedLine.trim();
   const key = entries.length ? stateKey(cwd, checks) : null;
   const lastGreen = readOwn(stamp);
@@ -628,7 +678,15 @@ try {
         }
       }
     }
-    if (FULL) ({ ran: scanned, whole } = scanTree(cwd, root, base, checks, left, flag));
+    // The untracked test files listed at the turn's start; a list that is missing, cut or garbled lists none.
+    let listed = null;
+    try {
+      const a = savedIds ? JSON.parse(savedIds) : null;
+      if (Array.isArray(a) && a.every((c) => typeof c === "string" && /^[0-9a-f]{16}$/.test(c))) listed = new Set(a);
+    } catch {
+      /* cut or garbled: none listed */
+    }
+    if (FULL) ({ ran: scanned, whole } = scanTree(cwd, root, base, checks, left, flag, listed));
     else [scanned, whole] = [true, true];
     // The project's switch files now against the modes the turn's record holds, both read as the hooks read them (no git
     // name, index flag or ignore rule decides what is seen). The finding names the file and the key, never a value. A
@@ -683,7 +741,7 @@ try {
     const acked = new Set(acks.status === 0 ? acks.stdout.split(/\s+/) : []);
     // The findings already there when the record was made pass, by count: one more of the same code blocks. A list that
     // is missing, cut or garbled passes none, as with no record.
-    let known = [];
+    let known = null;
     try {
       const a = savedCodes ? JSON.parse(savedCodes) : null;
       if (Array.isArray(a) && a.every((c) => typeof c === "string" && /^[0-9a-f]{8}$/.test(c))) known = a;
@@ -691,7 +749,7 @@ try {
       /* cut or garbled: none known */
     }
     const already = new Map();
-    for (const c of known) already.set(c, (already.get(c) ?? 0) + 1);
+    for (const c of known ?? []) already.set(c, (already.get(c) ?? 0) + 1);
     const fresh = found.filter((f) => {
       if (acked.has(f.code)) return false;
       const k = keptCode(cwd, f.code);
@@ -713,8 +771,12 @@ try {
       weaken =
         `⚠ the change weakens the tests, the checks or an ensemble switch (the test-weaken check, ENSEMBLE_DOD_TEST_WEAKEN): ` +
         `${open.slice(0, 6).map((f) => `${f.code} ${f.says}`).join("; ")}${open.length > 6 ? `; and ${open.length - 6} more` : ""}. ` +
+        // A record with no code list while the gate and the check are on: the findings already there were not told apart.
+        // With either off through a project file the record never holds codes, and the sentence would say nothing.
+        (FULL && SHA.test(recorded) && !known ? "The state at the turn's start was not recorded, so these findings can include ones from before the turn. " : "") +
         `Undo it if this turn made it, or tell the user why it is right (or that it was there before the turn) and then acknowledge ${open.length > 1 ? `all ${open.length} findings${open.length > 6 ? ", those not shown included," : ""}` : "it"} ` +
         ack +
+        "If the permission mode denies you the command, the user runs it with a leading `!`. " +
         "Until then it blocks again at each turn end, committed or not.";
       // With the gate or the check off through a project file, that file's off line would change nothing: the user gets
       // the acknowledgement, or the variable from outside the project.
@@ -756,12 +818,11 @@ try {
     if (lines.length) emitSystemMessage(lines);
     process.exit(0); // gate green → allow the stop
   }
-  const body = ["not done yet; fix before ending the turn:", ...failures, weaken].filter(Boolean).join("\n\n");
-  // The cap holds the excerpts; past it, a list of each failure's first line (its check and file) keeps every one named.
-  const reason =
-    body.length <= REASON_CAP
-      ? body
-      : `${body.slice(0, REASON_CAP)}\n\n[cut at ${REASON_CAP} characters; every failure:]\n${[...failures.map((f) => f.split("\n")[0]), weaken].filter(Boolean).join("\n")}`;
+  const body = ["not done yet; fix before ending the turn:", ...failures].join("\n\n");
+  // The cap holds the failures' excerpts; past it, a list of each failure's first line (its check and file) keeps every
+  // one named. The test-weaken part follows once and whole: its command must not be cut or repeated.
+  const cut = body.length <= REASON_CAP ? body : `${body.slice(0, REASON_CAP)}\n\n[cut at ${REASON_CAP} characters; every failure:]\n${failures.map((f) => f.split("\n")[0]).join("\n")}`;
+  const reason = [cut, weaken].filter(Boolean).join("\n\n");
   emitBlock(reason, note, offLine);
 } catch {
   process.exit(0); // fail-silent: never trap the session on a gate bug

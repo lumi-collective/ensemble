@@ -257,10 +257,11 @@ else — a one-line AC + risk note for a small fix, a fuller spec for a genuine 
   `checks` (§Canonical tooling contract) from a clean execution — **outcome-based**, never trusting a
   "tests pass" self-report — and flags **weakened tests**, the canonical reward-hack: a new skip or focus marker
   (`.skip(`, `.only(`, `fit(`), a new lint or type suppression, an assertion removed or changed, a test file moved out
-  of the test paths, or a changed `checks` entry, measured from the commit the turn started from (a finding already
-  there at the turn's start does not count). The test-weaken check
+  of the test paths, or a changed `checks` entry, measured from the commit the turn started from (a finding the gate
+  could record at the turn's start does not count). The test-weaken check
   is on by default (`ENSEMBLE_DOD_TEST_WEAKEN=off` turns it off); if a finding is right, tell the user why, then
-  acknowledge it with the one command the block shows. A red gate blocks the turn from ending. It fires once
+  acknowledge it with the one command the block shows (if the permission mode denies it, the user runs it with a
+  leading `!`). A red gate blocks the turn from ending. It fires once
   per stop episode and fails silent (a broken gate never traps the turn) — it forces the red state into
   view without owning the work.
 - **Data access default-DENY + a coverage gate.** Every data store denies by default; run the

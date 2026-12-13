@@ -7,7 +7,7 @@ page holds the details.
 
 | Hook | When | Does | On by default | Variable |
 |---|---|---|---|---|
-| `dod-gate` | turn end; it also notes HEAD and the findings already there at the turn's first message and at sub-agent start | Re-runs the project's `checks`. On a failure the turn stays open once, and the output goes back to Claude. A pass shows one line. The test-weaken check also blocks a change that skips tests, removes or changes assertions, or weakens `checks` since the turn or the sub-agent started. It also blocks a lint or type suppression in a non-`.md` file (see [the test-weaken check](#the-test-weaken-check)). | yes | `ENSEMBLE_DOD_GATE` |
+| `dod-gate` | turn end; it also notes HEAD, the findings already there and the untracked test files at the turn's first message and at sub-agent start | Re-runs the project's `checks`. On a failure the turn stays open once, and the output goes back to Claude. A pass shows one line. The test-weaken check also blocks a change that skips tests, removes or changes assertions, or weakens `checks` since the turn or the sub-agent started. It also blocks a lint or type suppression in a non-`.md` file (see [the test-weaken check](#the-test-weaken-check)). | yes | `ENSEMBLE_DOD_GATE` |
 | `model-guard` | before a sub-agent call | Flags a call that names no model alias, or a dated model id. | warns | `ENSEMBLE_MODEL_GUARD` |
 | `secret-guard` | before a shell, MCP, Read, Grep or MCP resource-read call | Denies a read of a secret value. Examples are a GitLab, GitHub or Gitea token, a CI/CD variable or job log, a credential file and the keychain. It also covers a `.env` file, a private ssh key and the whole environment. | yes | `ENSEMBLE_SECRET_GUARD` |
 | `command-check` | before a shell command | Denies a command you marked as discouraged, and names the one to use. In the `all` mode it also reminds Claude to review after a push of a `feature/` or `fix/` branch, or after it creates or merges a pull or merge request. | yes, the reminder only with `all` | `ENSEMBLE_COMMAND_CHECK` |
@@ -92,14 +92,21 @@ a pull between those turns brings other people's changes in, and one acknowledge
 A finding that was already there when the base was recorded does not block. At the base record the gate scans the
 tree and keeps the codes of its findings, and no line text. It does this only when it makes the record. A blocked
 turn, an Esc, an API error or a message you send while Claude works does not renew it. So your uncommitted work and
-your untracked test files pass when the turn does not change them. A sub-agent's record is made at its start. So a
+your untracked test files pass when the turn does not change them. Before the scan, the first record of a turn or a
+sub-agent also lists each untracked test file by a short id of its name, size, modification time and change time
+(ctime). At the turn end the gate reads the listed files that did not change last, only to see moved lines. They raise
+no finding, and the 16 MiB limit among them does not cut the scan. A listed file past that limit keeps no codes, so if
+the turn changes it, all of its findings block. Any edit changes the ctime, so it counts as a change, even when the
+size and the modification time are put back. A change of the file's metadata alone, such as `chmod`, counts too. A sub-agent's record is made at its start. So a
 change that the main session made before then passes at the sub-agent's stop, but it still blocks at the main
 session's turn end. The gate counts each code. So one more finding with the same code, an identical marker in the
 same place in a test, still blocks. One limit: if the turn removes a finding and adds an identical one elsewhere in
 the same file, the count does not change, so the swap passes.
 
-The gate keeps no codes, and every finding blocks, in these cases:
-- The record scan fails, reaches 6 seconds, or reaches the 16 MiB limit for untracked files.
+The gate keeps no codes, and every finding blocks, in the cases below. When a record exists but holds no codes, with
+`dod-gate` and the test-weaken check on, the block says that the state at the turn's start was not recorded.
+- The record scan fails or reaches 6 seconds. An untracked test file on the record's list still passes while it is
+  unchanged.
 - The record is made later in the turn, after a message in another worktree or after the repository's first commit,
   when that commit is made in the turn.
 - The last turn end's scan failed or reached a limit, or another Stop hook blocked after this gate's clean stop. Then
@@ -117,7 +124,8 @@ ancestor of HEAD in the worktree, the check uses HEAD. So a rebase, a squash, an
 followed by another commit hide the turn's commits. So does an amend when another branch still holds the old commit.
 A switch from a detached commit that is on no branch to a sibling commit looks like an amend, so it is measured from
 the old commit and can block. One acknowledgement clears it.
-It counts the lines of new untracked test files as added. It reads regular files only, 1 MiB each and 16 MiB in all.
+It counts the lines of new untracked test files as added. It reads regular files only, 1 MiB each and 16 MiB in all,
+the changed and new ones first.
 It does not read a new untracked file outside the test paths. It blocks on:
 - a new skip or focus marker in a test file, not in `.md` files. The markers are `it.skip(`, `describe.only(`,
   `it.skip.each(`, `test.skipIf(`, `t.skip(`, `xit(`, `xdescribe(`, `fit("`, `fdescribe("`, `@Ignore`, `@Disabled`,
@@ -156,7 +164,8 @@ when each character of the path is a letter, a digit or a combining mark of any 
 `._-/:~+@,=`, and `\` on Windows. bash, zsh, Git Bash and PowerShell read none of these as code inside double
 quotes. Any other character, such as `$`, a backtick, `"` or a typographic quote, leaves out the `-C`, and the
 block names the path apart from the command. The codes go into the repository's own `.git/config`. If the change is
-right, Claude tells you why and runs the command, and the same findings then pass. A very long list of codes can
+right, Claude tells you why and runs the command, and the same findings then pass. If the permission mode denies the
+command to Claude, you run it with a leading `!`. A very long list of codes can
 also be given in parts, one command for each part. A new weakening still blocks. The
 block says: "Until then it blocks again at each turn end, committed or not."
 

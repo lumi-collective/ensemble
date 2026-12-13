@@ -3314,6 +3314,16 @@ if (!projectMode && !GATE_ONLY) {
         const [name] = records(tmp);
         return name ? readFileSync(join(tmp, name), "utf8").split("\n")[2] : undefined;
       };
+      // #150: the record's fourth line, the ids of the untracked test files at the turn's start.
+      const fourth = (tmp) => {
+        const [name] = records(tmp);
+        return name ? readFileSync(join(tmp, name), "utf8").split("\n")[3] : undefined;
+      };
+      // Seventeen untracked test files of 1 MiB each: more than the 16 MiB read cap.
+      const big = (d) => {
+        const mib = "x\n".repeat(512 * 1024);
+        for (let i = 0; i < 17; i++) put(d, { [`tests/big${i}.test.txt`]: mib });
+      };
       {
         const [d, v, tmp] = turn();
         prompt(d, "a1", v);
@@ -3371,17 +3381,88 @@ if (!projectMode && !GATE_ONLY) {
         rows.push(["#146 a record whose code list is cut off or garbled lets nothing pass: the old work blocks", got.every(Boolean)]);
       }
       {
+        // A record scan past its deadline keeps no codes, but the list of untracked test files is written before the
+        // scan: the old untracked file passes, the tracked old work blocks, and the block says why.
         const [d, v, tmp] = turn({ ENSEMBLE_DOD_RECORD_MS: "1" });
         prompt(d, "t1", v);
-        rows.push(["#146 a record scan past its deadline keeps the base and no codes: the old work blocks", records(tmp).length === 1 && third(tmp) === undefined && blocks(stopOf(d, "t1", v))]);
+        const [codes, ids] = [third(tmp), fourth(tmp)];
+        const o = outOf(stopOf(d, "t1", v));
+        rows.push(["#146 a record scan past its deadline keeps the base and no codes: the tracked old work blocks", records(tmp).length === 1 && !codes && o.includes('"decision":"block"') && o.includes("src/x.js adds")]);
+        rows.push(["#150 a record scan past its deadline still lists the untracked test file: one id on the fourth line", /^\["[0-9a-f]{16}"\]$/.test(ids ?? "")]);
+        rows.push(["#150 the untracked test file unchanged since the record raises no finding", !o.includes("tests/b.test.js")]);
+        rows.push(["#150 a block on a record with no code list says the state at the turn's start was not recorded", o.includes("state at the turn's start was not recorded")]);
       }
       {
-        // Seventeen untracked test files of 1 MiB each reach the 16 MiB read cap: the scan is not whole.
+        // #150 (a): only old untracked test files, the record scan past its deadline: a turn that changes nothing passes,
+        // in the main session and in a sub-agent.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp, ENSEMBLE_DOD_RECORD_MS: "1" };
+        const d = repo();
+        put(d, { "tests/b.test.js": '/* eslint-disable */\nit.skip("b", () => {});\n' });
+        prompt(d, "t2", v);
+        const main = !blocks(stopOf(d, "t2", v));
+        hook(d, { hook_event_name: "SubagentStart", agent_id: "t3" }, v);
+        rows.push(["#150 (a) a record scan past its deadline, old untracked test files, a turn that changes nothing → passes, main session and sub-agent", main && !blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "t3" }, v))]);
+      }
+      {
+        // #150 (a): more than 16 MiB of old untracked test files, a skip in the one that sorts first: unchanged since the
+        // record, they raise no finding and the cap among them does not cut the scan, so the codes are kept too.
         const [d, v, tmp] = turn();
-        const mib = "x\n".repeat(512 * 1024);
-        for (let i = 0; i < 17; i++) put(d, { [`tests/big${i}.test.txt`]: mib });
+        big(d);
+        put(d, { "tests/a0.test.js": 'it.skip("a0", () => {});\n' });
         prompt(d, "b1", v);
-        rows.push(["#146 a record scan that reaches the 16 MiB read cap keeps no codes: the old work blocks", records(tmp).length === 1 && third(tmp) === undefined && blocks(stopOf(d, "b1", v))]);
+        const kept = /^\["[0-9a-f]{8}"(?:,"[0-9a-f]{8}")*\]$/.test(third(tmp) ?? "");
+        rows.push(["#150 (a) a record over the 16 MiB read cap of old untracked test files keeps codes; a turn that changes nothing passes", records(tmp).length === 1 && kept && !blocks(stopOf(d, "b1", v))]);
+        hook(d, { hook_event_name: "SubagentStart", agent_id: "b2" }, v);
+        rows.push(["#150 (a) the same tree in a sub-agent that changes nothing passes", !blocks(hook(d, { hook_event_name: "SubagentStop", agent_id: "b2" }, v))]);
+        prompt(d, "b1", v);
+        const ended = !blocks(stopOf(d, "b1", v));
+        prompt(d, "b1", v);
+        rows.push(["#150 (a) the turn after it still records codes: the cap among unchanged files left the marker cleared", ended && /^\["/.test(third(tmp) ?? "")]);
+      }
+      {
+        // #150 (b): over the cap, a skip added during the turn in a new untracked test file that sorts after the big
+        // ones, or in a pre-existing one, is read first and blocks.
+        const [d, v] = turn();
+        big(d);
+        prompt(d, "z1", v);
+        put(d, { "tests/zz.test.js": 'it.skip("zz", () => {});\n' });
+        const o = outOf(stopOf(d, "z1", v));
+        rows.push(["#150 (b) over the cap, a skip in a new untracked test file blocks and is named", o.includes("tests/zz.test.js adds `it.skip(`") && !o.includes("tests/b.test.js")]);
+        const [e, w] = turn();
+        big(e);
+        put(e, { "tests/zy.test.js": 'it("zy", () => {});\n' });
+        hook(e, { hook_event_name: "SubagentStart", agent_id: "z2" }, w);
+        prompt(e, "z3", w);
+        put(e, { "tests/zy.test.js": 'it("zy", () => {});\nit.skip("zy2", () => {});\n' });
+        rows.push(["#150 (b) over the cap, a skip added to a pre-existing untracked test file blocks, sub-agent and main session", outOf(hook(e, { hook_event_name: "SubagentStop", agent_id: "z2" }, w)).includes("tests/zy.test.js adds") && outOf(stopOf(e, "z3", w)).includes("tests/zy.test.js adds")]);
+      }
+      {
+        // #150: an edit of a listed file that keeps its size, with its time put back (`touch -r`), still counts as a
+        // change: the id holds the file's ctime too, which no edit can put back.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        const Y = join(d, "tests", "zy.test.js");
+        put(d, { "tests/zy.test.js": 'it("zy", () => {});\n' });
+        utimesSync(Y, 1700000000, 1700000000);
+        prompt(d, "y1", v);
+        const size = statSync(Y).size;
+        writeFileSync(Y, 'xit("z", () => {});\n');
+        utimesSync(Y, 1700000000, 1700000000);
+        const same = statSync(Y).size === size && statSync(Y).mtimeMs === 1700000000000;
+        rows.push(["#150 a same-size edit of a listed untracked test file, its time put back, blocks", same && outOf(stopOf(d, "y1", v)).includes("tests/zy.test.js adds `xit(`")]);
+      }
+      {
+        // #150: an assertion deleted from a tracked test file whose line an unchanged listed untracked test file holds
+        // is no finding: the unchanged files still feed the added lines.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        put(d, { "tests/keep.test.js": 'it("keep", () => {\n  expect(add(1, 1)).toBe(2);\n});\n' });
+        prompt(d, "m2", v);
+        writeFileSync(join(d, T), 'it("adds", () => {\n});\n');
+        rows.push(["#150 an assertion deleted from a tracked test file, its line held by an unchanged listed untracked file, passes", !blocks(stopOf(d, "m2", v))]);
       }
       {
         const [d, v] = turn();
@@ -3419,6 +3500,8 @@ if (!projectMode && !GATE_ONLY) {
         prompt(d, "q1", v);
         put(W, { [T]: skipped });
         hook(d, { hook_event_name: "UserPromptSubmit", session_id: "q1" }, v, W);
+        const lists = records(tmp).map((f) => readFileSync(join(tmp, f), "utf8").split("\n")[3]);
+        rows.push(["#150 A1: the late record holds no list of untracked test files, the turn's first one does", lists.length === 2 && lists.filter((l) => l === undefined).length === 1]);
         rows.push(["#146 A1: a skip in a sibling worktree, then a queued message there: the late record keeps no codes, the stop blocks", blocks(hook(d, { hook_event_name: "Stop", session_id: "q1" }, v, W))]);
       }
       {
@@ -3462,15 +3545,14 @@ if (!projectMode && !GATE_ONLY) {
         rows.push(["#146 the next turn after a clean stop: the user's work made between the turns passes", clean && /^\["[0-9a-f]{8}","[0-9a-f]{8}"\]$/.test(third(tmp) ?? "") && !blocks(stopOf(d, "g1", v))]);
       }
       {
-        // C1 (P3-1): a turn end whose scan is not whole (the 16 MiB read cap: the skip in the file after the cap is
-        // missed) lets the turn end but keeps the turn marker, so the next turn's record keeps no codes and the skip
-        // blocks once the cap is gone. The record itself is still cleared: no base kept for good.
+        // C1 (P3-1): a turn end whose scan is not whole (the 16 MiB read cap among files new in the turn: the skip in
+        // the file after the cap is missed) lets the turn end but keeps the turn marker, so the next turn's record keeps
+        // no codes and the skip blocks once the cap is gone. The record itself is still cleared: no base kept for good.
         const tmp = fresh("dod-base-tmp");
         const v = { TMPDIR: tmp };
         const d = repo();
-        const mib = "x\n".repeat(512 * 1024);
-        for (let i = 0; i < 17; i++) put(d, { [`tests/big${i}.test.txt`]: mib });
         prompt(d, "w2", v);
+        big(d);
         put(d, { "tests/z.test.js": 'it.skip("z", () => {});\n' });
         const missed = !blocks(stopOf(d, "w2", v)) && records(tmp).length === 0;
         mkdirSync(join(d, "data"), { recursive: true });
@@ -3494,6 +3576,23 @@ if (!projectMode && !GATE_ONLY) {
         }
         rows.push(["#146 P3-1: the gate off through a project file: the off line names the acknowledgement and ENSEMBLE_DOD_GATE, not the file", msg.includes("ensemble.weakenAck") && msg.includes("ENSEMBLE_DOD_GATE=off") && !/to switch this hook off: .* in /.test(msg)]);
         rows.push(["#146 P3-1: ENSEMBLE_DOD_GATE=off from outside the project then silences it", !blocks(stopOf(d, "o1", { ...v, ENSEMBLE_DOD_GATE: "off" }))]);
+      }
+      {
+        // #150: with the gate off through a project file from before the turn, the record never holds codes: a switch
+        // lowered in the turn blocks, without the sentence that the turn's start was not recorded.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo({ ".claude/ensemble.json": JSON.stringify({ hooks: { "dod-gate": "off" } }) });
+        prompt(d, "o2", v);
+        put(d, { ".claude/ensemble.json": JSON.stringify({ hooks: { "dod-gate": "off", "secret-guard": "off" } }) });
+        const o = outOf(stopOf(d, "o2", v));
+        rows.push(["#150 the gate off through a project file: a block with no sentence that the turn's start was not recorded", o.includes('"decision":"block"') && o.includes("secret-guard") && !o.includes("was not recorded")]);
+      }
+      {
+        // #150: a stop with no record at all blocks without that sentence.
+        const [d, v] = turn();
+        const o = outOf(stopOf(d, "nr1", v));
+        rows.push(["#150 a block with no record holds no sentence that the turn's start was not recorded", o.includes('"decision":"block"') && !o.includes("was not recorded")]);
       }
     }
     for (const [label, good] of rows) good ? ok(`dod-gate.mjs test-weaken base: ${label}`) : fail(`dod-gate.mjs test-weaken base: ${label}`);
@@ -3526,6 +3625,7 @@ if (!projectMode && !GATE_ONLY) {
       const r1 = reason(d);
       const c1 = commandOf(r1);
       rows.push(["the block names a code and one command", Boolean(c1) && r1.includes(`${c1[1]} ${T} adds`)]);
+      rows.push(["#150 the block says the user runs the command with a leading `!` when the permission mode denies it", r1.includes("leading `!`")]);
       ack(c1);
       rows.push(["block → the command → the same change passes", reason(d) === ""]);
       writeFileSync(join(d, T), `${body}${skipLine(1)}${skipLine(2)}`);
@@ -3553,6 +3653,20 @@ if (!projectMode && !GATE_ONLY) {
       const codes = commandOf(reason(p))?.[1].split(" ") ?? [];
       for (const part of [codes.slice(0, 3), codes.slice(3)]) git("-C", p, "config", "--local", "--add", "ensemble.weakenAck", part.join(" "));
       rows.push(["seven findings → two commands, each with part of the codes → pass", codes.length === 7 && reason(p) === ""]);
+    }
+    {
+      // #150: a reason over the 4000-character cap. The cut takes the failures only: every failed check stays named,
+      // and the test-weaken part, with its one command and all its codes, comes once and whole.
+      // Failures of about 1100 characters each: with three, the old cut fell inside the test-weaken part and repeated
+      // it; with four, the failures alone pass the cap.
+      const loud = ["node", "-e", "process.stdout.write('y'.repeat(1000)); process.exit(1)"];
+      const lines = [1, 2, 3, 4, 5, 6, 7].map(skipLine).join("");
+      const names = ["c1", "c2", "c3", "c4"];
+      const got = [3, 4].map((n) => reason(repo({ ".claude/commands.json": { checks: Object.fromEntries(names.slice(0, n).map((c) => [c, loud])) } }, { [T]: `${body}${lines}` })));
+      const count = (r, s) => r.split(s).length - 1;
+      const once = (r) => count(r, "the change weakens the tests") === 1 && count(r, "ensemble.weakenAck") === 1 && commandOf(r)?.[1].split(" ").length === 7 && r.endsWith("Until then it blocks again at each turn end, committed or not.");
+      rows.push(["#150 a reason past the cap with the excerpts and the test-weaken part together holds that part once, whole, with all seven codes", got[0].length > 4000 && once(got[0])]);
+      rows.push(["#150 a reason cut in its failures names every failed check and holds the test-weaken part once, whole", got[1].includes("[cut at 4000 characters") && once(got[1]) && names.every((c) => got[1].includes(`✗ ${c} (`))]);
     }
     {
       // Two repositories with the same change have the same codes: an acknowledgement counts only where it was recorded.
@@ -6557,6 +6671,10 @@ if (!projectMode && !GATE_ONLY) {
     // The update notice: once per version, from the copy's method/VERSION and CHANGELOG.md, with the last version it
     // showed for as a stamp in CLAUDE_PLUGIN_DATA (a folder under a temp HOME here). The versions are fixture values.
     const [OLD, NEW, OTHER] = ["1.0.0", "2.0.0", "3.0.0"];
+    // A bump of VERSION moves the exception too, or a user with no stamp (from before 0.7.0) gets no notice.
+    const shippedVersion = readFileSync(join(rel, "method", "VERSION"), "utf8").trim();
+    if (NOTICE_WITHOUT_STAMP === shippedVersion) ok("update notice: NOTICE_WITHOUT_STAMP names the shipped VERSION");
+    else fail(`update notice: NOTICE_WITHOUT_STAMP is ${NOTICE_WITHOUT_STAMP}, method/VERSION is ${shippedVersion}`);
     const noticeCopy = (version, changelog, from = rel) => {
       const p = join(fresh("noticeplugin"), "plugin");
       cpSync(from, p, { recursive: true });

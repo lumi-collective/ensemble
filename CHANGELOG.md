@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.1
+
+This release fixes a `dod-gate` block on findings that were there before the turn, in a work tree with many untracked test files.
+
+If you update from 0.6.x, read the 0.7.0 section too. It has breaking changes.
+
+Fixed:
+
+- At the turn's start the gate now lists the untracked test files by name, size and times. At the turn end a listed file that did not change raises no finding. Any edit counts as a change.
+- Before, a large tree of untracked test files cut the scan at the turn's start, so the gate knew none of the earlier findings. A turn that changed nothing could then block on all of them.
+- A skip that the turn adds to an untracked test file, new or old, still blocks.
+- When the record made at the turn's start holds no codes of the findings already there, the block now says so. Some of the findings can then come from before the turn.
+- A long block no longer cuts or repeats the acknowledgement command. Only the check output is shortened.
+- The block and the docs now say what to do when the permission mode denies the command to Claude: you run it with a leading `!`.
+
 ## 0.7.0
 
 This release makes `dod-gate` stop weakened tests by default. It also closes more ways to read a secret by accident,
