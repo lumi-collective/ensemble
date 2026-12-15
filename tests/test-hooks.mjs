@@ -10,7 +10,8 @@
 //                                 root-resolution table (a plugin-like copy run against a fixture project)
 //   node test-hooks.mjs <dir>     a project's own hook directory: output shape and bad input only
 //   node test-hooks.mjs --only <name>   a red/green run: only the lines naming <name> count, and no hook but the one
-//                                 named starts (the others see silence); never a release result
+//                                 named starts (the others see silence): a row that needs a second hook is skipped
+//                                 where started() guards it and shows red where it does not; never a release result
 //   ENSEMBLE_TEST_HOOKS_SUBSET=gate node test-hooks.mjs   the publish chain's self-test only: the hook contract and the
 //                                 removed-hooks rows, every other section skipped; never a release result
 //
@@ -2023,10 +2024,13 @@ if (!projectMode && !GATE_ONLY) {
       ["gh -R o/r pr create → denied", sh("gh -R o/r pr create --fill"), "github-usage", true],
       ["gh pr --repo o/r create → denied", sh("gh pr --repo o/r create --fill"), "github-usage", true],
       ["npm --prefix web install zod → denied", sh("npm --prefix web install zod"), "dependency-versions", true],
-      // Each of the seven wrapper words and VAR= before the command name are skipped.
+      // Seven of the wrapper words and VAR= before the command name are skipped.
       ["{ ( time command exec sudo env A=1 npm install zod → denied", sh("{ ( time command exec sudo env A=1 npm install zod"), "dependency-versions", true],
       // A wrapper's options, its numbers and an option's value are skipped with it; so are nohup, xargs, ! and then.
       ["sudo -u x npm install zod → denied", sh("sudo -u x npm install zod"), "dependency-versions", true],
+      // The other eleven letters in VALUED take the next word too, each pinned here by a value that is no number
+      // (sudo -u, env -u, timeout -s and xargs -I have rows of their own).
+      ["sudo -g x -h x -p x -C x -D x env -C x -P x xargs -J x -d x -E x -a x npm install zod → denied", sh("sudo -g x -h x -p x -C x -D x env -C x -P x xargs -J x -d x -E x -a x npm install zod"), "dependency-versions", true],
       ["sudo -E npm install zod → denied", sh("sudo -E npm install zod"), "dependency-versions", true],
       ["env -i npm install zod → denied", sh("env -i npm install zod"), "dependency-versions", true],
       ["env -u X npm install zod → denied", sh("env -u X npm install zod"), "dependency-versions", true],
@@ -2187,7 +2191,7 @@ if (!projectMode && !GATE_ONLY) {
 
     // parallel-agents counts running agents: a sub-agent's start and stop mark it, and a launch counts for a few seconds
     // until its start comes (two Agent calls in one message launch both before either starts).
-    {
+    if (started("playbook-hints.mjs")) {
       const launch = (tmp, extra = {}, tool = "Agent") => ph(pre(tool, { prompt: "x", model: "opus", run_in_background: true }, extra), { tmp });
       const life = (tmp, event, agent_id) => ph({ hook_event_name: event, agent_id, agent_type: "general-purpose" }, { tmp });
       const seq = [];
@@ -2983,7 +2987,7 @@ if (!projectMode && !GATE_ONLY) {
   // dod-gate's test-weaken base: HEAD recorded at the user's prompt (UserPromptSubmit, per session and worktree) or at a
   // sub-agent's start (SubagentStart, per agent), and read at the stop when it is an ancestor of HEAD; else HEAD. The
   // record step is silent. A pull or a merge inside the turn counts (the accepted limit).
-  {
+  if (started("dod-gate.mjs")) {
     const gitc = (d, ...a) => git("-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a);
     const T = "tests/a.test.js";
     const body = 'it("adds", () => {\n  expect(add(1, 1)).toBe(2);\n});\n';
@@ -6730,7 +6734,7 @@ if (!projectMode && !GATE_ONLY) {
       ["the stamp names this version: nothing, and the stamp stays", { stamp: NEW }, (o) => quiet(o) && o.stamp === NEW],
       ["no stamp, the version the exception names: the notice once, then the stamp", { plugin: pExc },
         (o) => o.s.includes(userLine("", NOTICE_WITHOUT_STAMP, pExc)) && told(o) && o.c.includes("The excepted notes.") && o.stamp === NOTICE_WITHOUT_STAMP && quiet(o.again())],
-      ["no stamp, any other version: a first install, silent, then the stamp", {}, (o) => quiet(o) && o.stamp === NEW],
+      ["no stamp, a version the exception does not name (a fixture only: the exception moves with VERSION): silent, then the stamp", {}, (o) => quiet(o) && o.stamp === NEW],
       ["profile off: no notice and no stamp written; the next start in light gives it", { stamp: OLD, vars: { ENSEMBLE_PROFILE: "off" } },
         (o) => quiet(o) && o.stamp === OLD && told(o.again({ vars: { ENSEMBLE_PROFILE: "light" } }))],
       ["profile full: the notice", { stamp: OLD, vars: { ENSEMBLE_PROFILE: "full" } }, (o) => told(o) && o.c.startsWith(FULL) && o.stamp === NEW],

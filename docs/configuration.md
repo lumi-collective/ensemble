@@ -175,9 +175,12 @@ indentation, up to the left margin. That is the test's declaration, with any blo
 line with no letter or digit, such as `{`, does not count. So an acknowledged marker does not cover the same marker on
 another test. A rename of that test blocks again. Two markers with the same lines around them share a code, and so do
 two skips at the left margin. A deleted assertion's code names its test the same way, from the base's version of the
-file. So `t.Fatal(err)` acknowledged in one test still blocks when it goes from another test. The same line deleted
-twice in one test shares a code. A file over 1 MiB gives no context. A `checks` code holds the new value, so a later
-change of that check blocks again.
+file. So `t.Fatal(err)` acknowledged in one test still blocks when it goes from another test. The enclosing lines stop
+at the first line at the left margin that holds a letter or digit, even inside the test. Visual Studio puts a C# `#if`
+at the margin, and a raw string or template line can sit there too. Then one acknowledgement can also pass the same
+change in another test. Mixed tabs and spaces can also pick the wrong lines, because the gate counts characters, not
+columns. The same line deleted twice in one test shares a code. A file over 1 MiB gives no context. A `checks` code
+holds the new value, so a later change of that check blocks again.
 
 ## Model guard
 

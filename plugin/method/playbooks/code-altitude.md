@@ -34,7 +34,7 @@ gates) still apply.
 
 ## How it composes with the rest of the method
 
-- **The dependency gate** (project `CLAUDE.md` "Ask before acting") is rung 4–5 made explicit:
+- **The dependency gate** (core §Ask before irreversible) is rung 4–5 made explicit:
   adding/upgrading a dependency needs sign-off — the ladder is the *first question* before you even
   ask. Most "should we add lib X?" dissolve at rung 3–4.
 - **Proportionality (core §Proportionality)** is the sibling axis: that one scales *ceremony*, this one scales

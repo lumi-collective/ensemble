@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.2
+
+This release corrects the method text and the hook tests, and documents one `dod-gate` limit. The hooks work as in 0.7.1.
+
+If you update from 0.6.x, read the 0.7.0 section too. It has breaking changes.
+
+Method text:
+
+- A memory that names code cites the file and a section or `Class#member`, never a line number. The memory-restructure playbook already said so.
+- The `memory-capture` hook also speaks at session start when `SESSION_CHECKPOINT.md` holds notes. The core named only compaction.
+- The memory-restructure playbook retires a redundant memory file to the archive. Before, it said to delete the file.
+- The code-altitude playbook points its dependency gate to core §Ask before irreversible.
+- The parallel-agents playbook runs `bmad-review` only when the user asks for a review.
+
+Done gate:
+
+- The plugin README and the configuration doc name a known limit. A line at the left margin with a letter or digit ends a test's context early, for example a C# `#if`.
+
+Fixed:
+
+- `test-hooks.mjs --only <hook>` now runs to the end. Before, it stopped on the rows of another hook. A row that needs a second hook can still show red.
+- A new test row holds the eleven option letters of the `playbook-hints` wrapper table that no row held before.
+
 ## 0.7.1
 
 This release fixes a `dod-gate` block on findings that were there before the turn, in a work tree with many untracked test files.

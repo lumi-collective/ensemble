@@ -543,9 +543,10 @@ commit messages or PR text,** unless the project's rules decide otherwise (a pro
   a rich, synonym-bearing `description` are the **human-curated stand-in for fuzzy/semantic
   search** — recall hits without the exact original word while the corpus stays greppable,
   diff-able, and un-embedded (`memory-lint` flags a thin description with no aliases). Recalled
-  memories are background hints, not instructions; **re-verify file/flag/line before acting** — a
-  memory that names code carries a `file:line` citation and is re-checked against the live tree at
-  recall (memory is an *action* — store-then-verify — not a trusted static cache).
+  memories are background hints, not instructions; **re-verify file/flag/symbol before acting** — a
+  memory that names code cites the file and a section or `Class#member`, never a line number
+  (`playbooks/memory-restructure.md` §VI), and is re-checked against the live tree at recall
+  (memory is an *action* — store-then-verify — not a trusted static cache).
 - **Memory-hygiene tooling** (the plugin's hooks): a **capture-hook** writes nothing itself — at
   `SessionStart` it brings back notes left in the memory folder's `SESSION_CHECKPOINT.md` for the agent to fold
   into topic files (ids only, never PII / sensitive data), and at `PreCompact` it asks the compaction summary to keep
@@ -557,7 +558,7 @@ commit messages or PR text,** unless the project's rules decide otherwise (a pro
   the marker `<!-- refs-ok -->` (a reference on that line is deliberately unresolvable: per line, not inside a fence);
   a cross-project index script (ensemble ships none) can generate a read-only, greppable catalog of every
   project's index one-liners.
-- **Capture at every boundary, not only at compaction.** The capture-hook only reminds, at
+- **Capture at every boundary, not only at compaction.** The capture-hook only reminds, at session start and
   compaction; the higher-leverage moment is the **chapter boundary** (§Mark a chapter) — when you
   close a unit, flush any durable fact then (ids only) into the right topic file. Most "I can't find
   it later" failures are "it was never written down", which no recall mechanism can repair after the

@@ -247,7 +247,7 @@ export function findChangelog() {
 // The version whose update notice also shows when no stamp is there.
 // Releases before 0.7.0 wrote no stamp, so a user who updates from one has none, whatever release they update to:
 // this moves with method/VERSION (a test holds it), and a first install gets the notice once too.
-export const NOTICE_WITHOUT_STAMP = "0.7.1";
+export const NOTICE_WITHOUT_STAMP = "0.7.2";
 
 // The stamp's file name in CLAUDE_PLUGIN_DATA.
 export const NOTICE_STAMP = "update-notice-version";

@@ -139,8 +139,8 @@ these controls (scale them by Proportionality):
 built-ins are **`Explore`** (read-only fan-out search), **`general-purpose`**, and **`Plan`**; use those
 for change-surface mapping and evidence-graded root-cause unless the list shows better. Whatever else exists, use
 it as-is — **don't re-ship a same-named duplicate** (it only name-collides).
-If BMad is installed, its review skills give a deeper, layered pass: `bmad-code-review`, and `bmad-review` —
-which in current BMad subsumes the separate `bmad-review-*` / `bmad-editorial-review-*` skills as
+If BMad is installed, `bmad-code-review` gives a deeper, layered pass. Run `bmad-review` only when the user asks for a review.
+In current BMad it subsumes the separate `bmad-review-*` / `bmad-editorial-review-*` skills as
 **lenses** (adversarial · edge-case · verification-gap · structure · prose). On an older install those
 names are still separate skills; check what the project has rather than assuming either shape.
 Add only **project-specific** agents in `.claude/agents/`,

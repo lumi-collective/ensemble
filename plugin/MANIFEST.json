@@ -1,25 +1,25 @@
 {
-  "version": "0.7.1",
+  "version": "0.7.2",
   "source": "mirror",
-  "digest": "4bec80644686decfc3f0c89c98a3d4f77899e255e22a7065d006cce951fb5691",
+  "digest": "a65a5df582846f84bf058e0c2a32cb68cdd3f85b7045b4b0ae2b6bc63b623012",
   "files": {
     ".claude-plugin/icon.png": {
       "sha256": "4659d26a706e29d80df3b63ec1388bd8426495024c409fd38b25fa30a56fc90e"
     },
     ".claude-plugin/plugin.json": {
-      "sha256": "0dce115e040f8d76834c15437b3b3b56833c3401c3369b0f3dee2ed4c17340ae"
+      "sha256": "49dbd74d7e8d2f64228e6a0ebabd7ce11a621c0ef4904c13aee441cfe62ab395"
     },
     "CHANGELOG.md": {
-      "sha256": "f74597b70f649dfd45c2810b6da69ba8e65b5ca8bc85e8471e8ba37eb7a0f498"
+      "sha256": "76a061344d39a14d6ea82d4e349d9c92129ce97c628abac47083d236ea7dbb05"
     },
     "LICENSE": {
       "sha256": "64e0d625ab12fa137dd870b042af233ae8c6f27fde8f1a593e497c236d31b12c"
     },
     "README.md": {
-      "sha256": "52f0f8be57ff82471fa4733bd4783ea8df88ddbe7fb2fbb26cd79ad0778089eb"
+      "sha256": "b2426ff427a53bfff74478e7608fc58c525a6348a3d8d3c253a0e9277174ab13"
     },
     "hooks/_hook-io.mjs": {
-      "sha256": "bf2870bcc0db5055c29facd5309d32ffe42c7a1b6dec68867371123b94ffee23"
+      "sha256": "9bfc4fa4ef9f8bce7903e8f53cc1c60a702c295463db7eddde6fee56a7bc8e47"
     },
     "hooks/_manifest.mjs": {
       "sha256": "1c760ca61970bec87858dbba1cc92544b594ce28060081abac6a3dcdd0e55322"
@@ -61,7 +61,7 @@
       "sha256": "1f6e28acc6e081fa468d060fac8580a7390d842cc6323fafe1de57f7759036dd"
     },
     "method/CLAUDE.core.md": {
-      "sha256": "b7f8ed3e8de273cea1a8062cb727fb340aa38ee814a986a60c2ffd784d9602dd"
+      "sha256": "228420b9e9522969ac96154496a6f23950291c81a3b8974bcc83955088582243"
     },
     "method/CLAUDE.hot.light.md": {
       "sha256": "a29925867a825d99c51c0db82481dc19d6cb9b7aefa4bb09da7e4a7c271ca103"
@@ -70,13 +70,13 @@
       "sha256": "9016981168a28fc6efca98c0f78b9561ad7d7d1a3cde1c4cbf44bf39bb59a6c0"
     },
     "method/VERSION": {
-      "sha256": "902311c7bb38fa1658ff403def6158ee7378fe9d6e2e284fa1c38735c31bd30b"
+      "sha256": "d0176718bd214ce8474c06ed61c395ca113fdfc2acdd86d9aa9933b40d9b561e"
     },
     "method/playbooks/bmad-v7-routing.md": {
       "sha256": "3c847377c7bd96bc087e7fa8586823408b0124d022b511ef7cdf58265129b934"
     },
     "method/playbooks/code-altitude.md": {
-      "sha256": "672aa8e119c7b34a23c0794acc75f99d6617046129d5a2b675c3a2322308aaab"
+      "sha256": "58c4a676e1110b75a2da1bffa6b7e3eee3adfdf27935e0b517d73e1c1874391e"
     },
     "method/playbooks/codebase-design.md": {
       "sha256": "790160cc0b34fdf6e289e93554e6f037ea6abc1334ed9c04c9918e4dba82c2a9"
@@ -91,10 +91,10 @@
       "sha256": "813c19e2d554a27bf926d91e5355df1ee96f2f4a84628b558284d4aad130c436"
     },
     "method/playbooks/memory-restructure.md": {
-      "sha256": "8c56d3fa69063ea658cee18783bebf8648c2c406029471484d2d8d473730b6e8"
+      "sha256": "b73073855e1ab3db4c5777821fe4e2278f089503a2bd22239d19cd3b82e9d361"
     },
     "method/playbooks/parallel-agents.md": {
-      "sha256": "38c28e93e81b4280634520738328dce0fde1896247faa5477617506bdf67e5b2"
+      "sha256": "5eea3c851f869ed768a67dc70550fdf94c4ca80094af7158495baf6c1e21be7b"
     },
     "method/playbooks/plain-english.md": {
       "sha256": "e28941db636e31b0dcc8f2e3f552a993eda1db86cffeac1c243da9962ee0f966"
