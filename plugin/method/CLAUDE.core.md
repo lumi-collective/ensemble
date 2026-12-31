@@ -55,8 +55,9 @@
   announce it** ("doing X next — say stop to redirect") instead of asking. Reserve these questions
   for scope, risk, and design forks — over-asking on every step makes the loop long. **A gated go/skip is always
   asked, never assumed:** a commit, a push, opening or merging a PR, and a release. One exception: a BMad build has
-  the yes for its own local commit (`bmad-build` at step 5 or in its one-shot route; `bmad-build-auto` where the
-  project allows unattended work; the `bmad-v7-routing` playbook), but its push still asks.
+  the yes for its own local commit (`bmad-agent-dev` once its checks pass, and its `auto` mode where the project
+  allows unattended work; a project turns it off with `[workflow] commit = "none"`; the `bmad-v7-routing`
+  playbook), but its push still asks.
 - **Ask before irreversible / outward-facing actions** (repo/branch create-delete, sending,
   schema/auth changes, dependency add/upgrade). Approval in one context doesn't extend to the
   next: a new session, a sub-agent or another object is a new context, and a compaction is not (§Glossary). When requirements are ambiguous, stop and ask — never guess. **Confirm before publishing
@@ -227,8 +228,8 @@ the delegation rules (§Delegation), and the BMad half of the brief, the persona
   reinstall re-offers them) — a deliberate choice, not a one-way door.
 - **Centralize cross-cutting agent rules in the ONE channel the harness auto-loads** — the project's
   always-loaded instructions (`AGENTS.md` / `CLAUDE.md`), which general-purpose and custom sub-agents load too — not scattered
-  per-skill. A framework's own context file is not that channel by default. BMad 7.1 is the exception:
-  `bmad-project-context` writes an `AGENTS.md` block; where a `CLAUDE.md` exists, import it there (`@AGENTS.md`).
+  per-skill. A framework's own context file is not that channel by default. BMad is the exception:
+  `bmad-project-context` edits the project's `AGENTS.md` itself; where a `CLAUDE.md` exists, import it there (`@AGENTS.md`).
   **Verify the channel actually
   resolves** before relying on it (a glob through a symlinked dir may silently match nothing). Sub-agents
   otherwise drift from convention (see §Memory).

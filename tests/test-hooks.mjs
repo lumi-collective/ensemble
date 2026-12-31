@@ -1655,6 +1655,9 @@ if (!projectMode && !GATE_ONLY) {
       // The two rules that came over from the removed per-prompt reminder: skip no step; the project's routing rule first.
       ["the BMad half: skip no step, especially the pre-push review-offer", alone, (o) => o.includes("skip no step, especially the pre-push review-offer")],
       ["the BMad half: the project's own .claude/rules/ routing rule before the playbook", alone, (o) => /project's own `\.claude\/rules\/` rule[^]*else playbook `bmad-v7-routing`/.test(o)],
+      // BMad 7.3 (#157): Amelia's skill builds and commits, `commit = "none"` turns that off, `review_model` picks the
+      // review model; the deprecated `bmad-build` and its step 5 are gone.
+      ["the BMad half: bmad-agent-dev, commit = \"none\" and review_model; no bmad-build, no step 5", alone, (o) => o.includes("`bmad-agent-dev`") && o.includes('`commit = "none"`') && o.includes("`review_model`") && !o.includes("bmad-build") && !o.includes("step 5")],
       ["only a project-scope bmad-* skill → the BMad half", residue(repo("res-skill", [".claude/skills/bmad-x"])), (o) => o?.includes(HALF)],
       ["no project root, a user-scope skill → the BMad half", residue(neutralCwd, userHome), (o) => o?.includes(HALF)],
       ["no BMad anywhere → silent", residue(bare), (o) => o === ""],

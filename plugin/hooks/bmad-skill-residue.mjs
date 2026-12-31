@@ -18,9 +18,10 @@ const BMAD =
   "adds value (Mary, John, Sofia, Winston, Sally, Amelia), ask: clickable multi-select, recommended-first, persona + *why*, " +
   'plus "no BMad". Chores, recon, config and Q&A skip it; a contract that mandates BMad binds. The sub-agent\'s ' +
   "**FIRST action invokes the skill**; brief it with the task, the AC and the persona's history. Walk the flow in " +
-  "order; skip no step, especially the pre-push review-offer. `bmad-build` may commit locally at its step 5; the push " +
-  "stays gated. BMad's review lenses run on their dispatcher's model: dispatch `bmad-build` and `bmad-code-review` at " +
-  "the tier the review needs. Routing: the project's own `.claude/rules/` rule " +
+  "order; skip no step, especially the pre-push review-offer. `bmad-agent-dev` may commit locally once its checks " +
+  "pass (a project's `commit = \"none\"` turns it off); the push stays gated. BMad's review lenses run on their " +
+  "dispatcher's model unless `review_model` names one (the playbook recommends `opus`): else dispatch " +
+  "`bmad-agent-dev` and `bmad-code-review` at the tier the review needs. Routing: the project's own `.claude/rules/` rule " +
   "when it has one, else playbook `bmad-v7-routing`. (core §BMad-first)";
 
 if (hookSetting(import.meta.url) === "off") await exitDrained();

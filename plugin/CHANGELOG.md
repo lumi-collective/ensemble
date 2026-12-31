@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.3
+
+This release moves the method text to BMad 7.3. That covers the core, the BMad routing playbook and the BMad text that a hook gives at session start. The hooks otherwise work as in 0.7.2.
+
+If you update from 0.6.x, read the 0.7.0 section too. It has breaking changes.
+
+BMad 7.3:
+
+- The session-start BMad text and the core now name `bmad-agent-dev` (Amelia) for builds. Before, they named `bmad-build`, which BMad 7.3 deprecates.
+- Amelia still commits locally after the checks pass. A project turns this off with `[workflow] commit = "none"` in `_bmad/custom/bmad-agent-dev.toml`.
+- Amelia's ORCHESTRATE also makes a branch and worktrees, merges them and removes the worktrees. The routing playbook offers it only when the user names it, because the commit exception does not cover these steps.
+- The routing playbook recommends `review_model = "opus"` for `bmad-agent-dev` and `bmad-code-review`. Without it, a BMad review runs on the model of the agent that starts it.
+- The routing playbook uses the 7.3 names: `bmad-distill` for notes from a source, Amelia's TEST for e2e tests, and the review levels `low`, `medium` and `high`.
+- The routing playbook lists `bmad-ingest` and `bmad-qa-generate-e2e-tests` as retired, and `bmad-build` and `bmad-build-auto` as deprecated.
+- The Unattended section of the routing playbook describes `bmad-agent-dev auto`. A build now writes its result to a `*-result.md` file.
+- The core and the routing playbook now say that `bmad-project-context` edits `AGENTS.md` directly.
+- The routing playbook now says that the retrospective writes no ADR.
+- The routing playbook names Nadia, the persona of the founder module, and no longer names a party-mode room that BMad does not ship.
+
+Tests:
+
+- A new test row checks that the BMad text names `bmad-agent-dev`, `commit = "none"` and `review_model`, and no longer names `bmad-build`.
+
 ## 0.7.2
 
 This release corrects the method text and the hook tests, and documents one `dod-gate` limit. The hooks work as in 0.7.1.
