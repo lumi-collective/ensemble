@@ -547,7 +547,9 @@ commit messages or PR text,** unless the project's rules decide otherwise (a pro
   memories are background hints, not instructions; **re-verify file/flag/symbol before acting** — a
   memory that names code cites the file and a section or `Class#member`, never a line number
   (`playbooks/memory-restructure.md` §VI), and is re-checked against the live tree at recall
-  (memory is an *action* — store-then-verify — not a trusted static cache).
+  (memory is an *action* — store-then-verify — not a trusted static cache). So a binding rule (a gate, a "never", an
+  "always") goes into `CLAUDE.md` or `.claude/rules/`, on the user's yes; memory keeps the fact, the preference and
+  the why.
 - **Memory-hygiene tooling** (the plugin's hooks): a **capture-hook** writes nothing itself — at
   `SessionStart` it brings back notes left in the memory folder's `SESSION_CHECKPOINT.md` for the agent to fold
   into topic files (ids only, never PII / sensitive data), and at `PreCompact` it asks the compaction summary to keep

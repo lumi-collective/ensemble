@@ -39,6 +39,8 @@ it only on the user's yes. Write each file in the language its project uses. Nev
 ## 4. Lessons → rule or memory deltas, for the user's yes
 
 Scan the session for these signals:
+- **Binding instruction:** the user set a rule for later sessions too, in so many words ("never", "always", "from now
+  on").
 - **Repeated correction:** the user said the same "don't" or "always" twice, or explained a constraint again.
 - **Rework:** a change was reverted, or redone the same way twice.
 - **Escaped defect:** a bug got past a gate that should have caught it. Write a 3-line postmortem, then the prevention.
@@ -47,9 +49,10 @@ Scan the session for these signals:
 For each hit:
 1. Name the lesson in one line, with the principle as a command (a check, a constraint or a heuristic).
 2. Pick the smallest durable home, the most enforceable that fits: a memory topic, a recurring-findings line, a
-   lint, test or hook, or a rule-file line. A rule-file line needs the user's own words quoted verbatim from two
-   sessions: this one and an earlier one, found in a past session's transcript or in memory. With only one session,
-   the home is a memory topic.
+   lint, test or hook, or a rule-file line. A rule-file line needs the user's own words quoted verbatim. For a binding
+   instruction, this session's quote is enough, because memory is background and does not bind. Any other lesson needs
+   a quote from two sessions: this one and an earlier one, found in a past session's transcript or in memory. With
+   only one session, its home is a memory topic.
 3. Draft a delta (ADD, UPDATE, MERGE duplicates, MARK stale), checked against what already exists.
 
 Show all deltas at once, each with where it lands, and write only the ones the user says yes to. A clean session

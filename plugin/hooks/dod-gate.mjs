@@ -234,7 +234,13 @@ function saveOutput(file, text) {
 // A stamp or a record, through saveOutput(). A refused rename leaves none: the gate removes the file it just created.
 function stampAs(file, text) {
   const saved = saveOutput(file, text);
-  if (saved && saved !== file) unlinkSync(saved);
+  if (saved && saved !== file) {
+    try {
+      unlinkSync(saved);
+    } catch {
+      /* the folder refuses the delete too: the file stays, and the caller's block still goes out */
+    }
+  }
 }
 
 // A stamp or a record of this gate's, or "". In a shared temp folder another user could plant the name as a symlink or
@@ -485,6 +491,33 @@ const baseFile = (cwd) => {
 // turn (a message in another worktree, or after the repository's first commit, made in the turn) and keeps no codes: the turn's own change
 // would count as already there. A name that is there but not this gate's counts as there.
 const turnFile = () => (typeof payload?.session_id === "string" && payload.session_id ? join(tmpdir(), `ensemble-dod-turn-${idOf(`turn\0${payload.session_id}`)}`) : null);
+// A code list as a record or a trace holds it, or null when it is missing, cut or garbled.
+const codesIn = (line) => {
+  try {
+    const a = line ? JSON.parse(line) : null;
+    return Array.isArray(a) && a.every((c) => typeof c === "string" && /^[0-9a-f]{8}$/.test(c)) ? a : null;
+  } catch {
+    return null;
+  }
+};
+// The trace of a test-weaken block in a turn that began with no prompt (such as a `!` command): no record, no marker.
+// Its second line holds the codes of the findings then. The continuation's stop leaves the marker off, and the next
+// prompt's record keeps only these codes, those still there: the same findings do not block for good, and one made
+// after the block still does. The next prompt removes it, and so does the next turn's Stop (not a StopFailure: what an API error
+// cut off was never named).
+const TRACE = "no prompt";
+const traceFile = () => (typeof payload?.session_id === "string" && payload.session_id ? join(tmpdir(), `ensemble-dod-noprompt-${idOf(`noprompt\0${payload.session_id}`)}`) : null);
+const readTrace = () => {
+  const [word, codes] = readOwn(traceFile()).split("\n");
+  return word === TRACE ? codesIn(codes) : null;
+};
+const dropTrace = () => {
+  try {
+    unlinkSync(traceFile());
+  } catch {
+    /* none there */
+  }
+};
 const exists = (f) => {
   try {
     lstatSync(f);
@@ -498,10 +531,13 @@ if (event === "UserPromptSubmit" || event === "SubagentStart") {
   if (SCAN) try {
     // A sub-agent's record is made at its own start: always its first.
     let first = true;
+    let traced = null;
     if (event === "UserPromptSubmit") {
       const t = turnFile();
       first = Boolean(t) && !exists(t);
       if (first) stampAs(t, "turn");
+      traced = readTrace();
+      dropTrace();
     }
     const root = resolveProjectRoot({ cwd: payload?.cwd, metaUrl: import.meta.url });
     const cwd = root && resolveWorkTree({ cwd: payload?.cwd, root });
@@ -516,16 +552,24 @@ if (event === "UserPromptSubmit" || event === "SubagentStart") {
         const rec = `${sha}\n${JSON.stringify(modesOf(root))}`;
         stampAs(file, rec);
         if (FULL && first) {
+          // A cut scan leaves the trace's codes as they are.
+          if (traced) stampAs(file, `${rec}\n${JSON.stringify(traced)}`);
           const deadline = Date.now() + RECORD_SCAN_MS;
           // The list's git calls get 2 s of their own, so a short scan deadline still leaves the list; at the default
           // deadline those 2 s count against the scan's 6, inside the 10 s timeout.
           const ids = untrackedIds(cwd, Date.now() + 2000);
           const list = ids ? `\n${JSON.stringify(ids)}` : "";
-          if (ids) stampAs(file, `${rec}\n${list}`);
+          if (ids && !traced) stampAs(file, `${rec}\n${list}`);
           const codes = [];
           const cfg = readCommands({ root });
           const { whole } = scanTree(cwd, root, sha, cfg && cfg.checks ? cfg.checks : {}, () => Math.max(1, deadline - Date.now()), (f, kind, text) => codes.push(keptCode(cwd, codeOf(f, kind, text))), new Set(ids ?? []), true);
-          if (whole) stampAs(file, `${rec}\n${JSON.stringify(codes)}${list}`);
+          if (whole) {
+            // After a trace, only what its block named and is still there passes, by count. The list of untracked files
+            // would let a finding made after the block pass, so it goes in only when there is none.
+            const named = [...(traced ?? [])];
+            const kept = traced ? codes.filter((c) => named.includes(c) && named.splice(named.indexOf(c), 1)) : codes;
+            stampAs(file, `${rec}\n${JSON.stringify(kept)}${kept.length === codes.length ? list : ""}`);
+          }
         }
       }
     }
@@ -543,10 +587,10 @@ if (failed && payload?.agent_id) process.exit(0);
 // Already continuing because of a previous block → fire once, don't loop (the harness also caps this). It runs no
 // scan, so the record stays. When another Stop hook blocked after this gate's clean stop, the turn goes on and the
 // marker is gone: put it back, so the next record keeps no codes and the continuation's change is not taken as
-// already there.
+// already there. Not after this gate's own block in a turn that began with no prompt (traceFile()).
 if (payload?.stop_hook_active) {
   const t = event === "Stop" && SCAN ? turnFile() : null;
-  if (t && !exists(t)) {
+  if (t && !exists(t) && !readTrace()) {
     try {
       stampAs(t, "turn");
     } catch {
@@ -555,6 +599,7 @@ if (payload?.stop_hook_active) {
   }
   process.exit(0);
 }
+if (event === "Stop") dropTrace();
 
 // The contract comes from the project root; the checks run in the checkout the session works in — the root,
 // whatever subdirectory it has moved into, or the agent worktree it has moved to.
@@ -741,13 +786,7 @@ try {
     const acked = new Set(acks.status === 0 ? acks.stdout.split(/\s+/) : []);
     // The findings already there when the record was made pass, by count: one more of the same code blocks. A list that
     // is missing, cut or garbled passes none, as with no record.
-    let known = null;
-    try {
-      const a = savedCodes ? JSON.parse(savedCodes) : null;
-      if (Array.isArray(a) && a.every((c) => typeof c === "string" && /^[0-9a-f]{8}$/.test(c))) known = a;
-    } catch {
-      /* cut or garbled: none known */
-    }
+    const known = codesIn(savedCodes);
     const already = new Map();
     for (const c of known ?? []) already.set(c, (already.get(c) ?? 0) + 1);
     const fresh = found.filter((f) => {
@@ -768,16 +807,23 @@ try {
       const quotable = (process.platform === "win32" ? /^[\p{L}\p{M}\p{N} ._\-/:~+@,=\\]*$/u : /^[\p{L}\p{M}\p{N} ._\-/:~+@,=]*$/u).test(cwd);
       const set = `config --local --add ensemble.weakenAck "${open.map((f) => f.code).join(" ")}"`;
       const ack = quotable ? `with one command: git -C "${cwd}" ${set}. ` : `with one command, run in the worktree: git ${set}. The worktree's path: ${cwd.replace(/[\x00-\x1f\x7f]/g, "?")}. `;
+      // A turn that began with no prompt: neither a record nor the turn's marker. Only a trace that was written counts:
+      // in a temp folder that takes no file, every turn looks like this.
+      const t = event === "Stop" && FULL && !SHA.test(recorded) ? turnFile() : null;
+      if (t && !exists(t)) stampAs(traceFile(), `${TRACE}\n${JSON.stringify(found.map((f) => keptCode(cwd, f.code)))}`);
+      const noPrompt = Boolean(t) && !exists(t) && Boolean(readTrace());
       weaken =
         `⚠ the change weakens the tests, the checks or an ensemble switch (the test-weaken check, ENSEMBLE_DOD_TEST_WEAKEN): ` +
         `${open.slice(0, 6).map((f) => `${f.code} ${f.says}`).join("; ")}${open.length > 6 ? `; and ${open.length - 6} more` : ""}. ` +
         // A record with no code list while the gate and the check are on: the findings already there were not told apart.
         // With either off through a project file the record never holds codes, and the sentence would say nothing.
-        (FULL && SHA.test(recorded) && !known ? "The state at the turn's start was not recorded, so these findings can include ones from before the turn. " : "") +
+        (noPrompt || (FULL && SHA.test(recorded) && !known) ? "The state at the turn's start was not recorded, so these findings can include ones from before the turn. " : "") +
         `Undo it if this turn made it, or tell the user why it is right (or that it was there before the turn) and then acknowledge ${open.length > 1 ? `all ${open.length} findings${open.length > 6 ? ", those not shown included," : ""}` : "it"} ` +
         ack +
         "If the permission mode denies you the command, the user runs it with a leading `!`. " +
-        "Until then it blocks again at each turn end, committed or not.";
+        (noPrompt
+          ? "This turn began without a prompt (such as a `!` command), so tell the user now: once the user's next prompt in this worktree records them, these findings count as already there and do not block."
+          : "Until then it blocks again at each turn end, committed or not.");
       // With the gate or the check off through a project file, that file's off line would change nothing: the user gets
       // the acknowledgement, or the variable from outside the project.
       if (!FULL) offLine = `a project file that switches dod-gate or its test-weaken check off does not silence this finding. To let it pass, acknowledge it ${ack}Or set ENSEMBLE_DOD_GATE=off in the shell or in the "env" of ~/.claude/settings.json, while no project settings file sets that variable`;

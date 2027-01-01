@@ -114,10 +114,24 @@ The gate keeps no codes, and every finding blocks, in the cases below. When a re
   interrupted turn followed by a turn in another worktree, that can last until you acknowledge the findings.
 - The record is cut, or the turn ends in another worktree that has no record.
 
+A `!` command can start a turn without a prompt. If the turn before it left no base record and no turn marker, the
+gate measures from HEAD. It cannot tell old findings from new ones, so every finding blocks. The block says that the
+state at the turn's start was not recorded. With `dod-gate` and the test-weaken check on, it blocks once in each such
+turn. The gate keeps the codes of the findings in that block. Your next prompt in the same worktree records the codes
+of those that are still there, and these findings count as already there. A weakening that Claude made in that turn
+before the block does too, and one that Claude also committed before that block's check does not block at all. A test
+or check weakened after the block still blocks, unless that is committed before your next prompt. Your own weakening
+before that prompt blocks too. An ensemble switch lowered before that prompt does not block. In a repository with no
+commit, the findings block until you acknowledge or commit them. When the next prompt comes from another worktree, the
+findings of both worktrees can block until you acknowledge them. After an Esc or a block in a turn that began with a
+prompt, the older record or marker is still there. Then a turn that a `!` command starts blocks like any other.
+
 A weakening that nobody acknowledged and that is still uncommitted counts as already there when a new base record is
-made. That happens in a new session, after a turn that ends without a block, and when the record in the temp folder is
-gone and the turn marker is gone too. The record belongs to one session id and one worktree. Whether `/clear`, a resume or a compaction gives the
-session a new id was not measured, and the Claude Code docs do not say.
+made. That happens in a new session and after a turn that ends without a block. It also happens when the record in the
+temp folder and the turn marker are both gone. One exception: after a block in a turn without a prompt, the record
+that your next prompt makes in the same session and worktree holds only the findings of that block. The record belongs
+to one session id and one worktree. Whether `/clear`, a resume or a compaction gives the session a new id was not
+measured, and the Claude Code docs do not say.
 
 A plain `git commit --amend` is seen, and so is `git reset --soft` with a new commit. Otherwise, if the base is not an
 ancestor of HEAD in the worktree, the check uses HEAD. So a rebase, a squash, an amend of the first commit and an amend
@@ -167,7 +181,9 @@ block names the path apart from the command. The codes go into the repository's 
 right, Claude tells you why and runs the command, and the same findings then pass. If the permission mode denies the
 command to Claude, you run it with a leading `!`. A very long list of codes can
 also be given in parts, one command for each part. A new weakening still blocks. The
-block says: "Until then it blocks again at each turn end, committed or not."
+block says: "Until then it blocks again at each turn end, committed or not." In a turn without a
+prompt and without an older record or marker, the block says instead that the findings pass once your next prompt in
+this worktree records them.
 
 A marker's code also names the test it marks. For an attribute such as `#[ignore]` or `@Disabled`, that is the
 declaration below it. For an in-body skip such as Go's `t.Skip(`, it is the lines that enclose the skip by

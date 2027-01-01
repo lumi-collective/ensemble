@@ -3596,10 +3596,169 @@ if (!projectMode && !GATE_ONLY) {
         rows.push(["#150 the gate off through a project file: a block with no sentence that the turn's start was not recorded", o.includes('"decision":"block"') && o.includes("secret-guard") && !o.includes("was not recorded")]);
       }
       {
-        // #150: a stop with no record at all blocks without that sentence.
+        // A turn that a `!` command starts has no UserPromptSubmit: no record and no marker. The old work blocks once,
+        // and the block says that the start was not recorded; the next prompt's record then holds the old work's codes.
+        const [d, v, tmp] = turn();
+        const active = () => hook(d, { hook_event_name: "Stop", session_id: "b1", stop_hook_active: true }, v);
+        const bang = outOf(stopOf(d, "b1", v));
+        rows.push(["a turn with no prompt: the old work blocks, and the block says that the start was not recorded and does not promise a block at each turn end", bang.includes('"decision":"block"') && bang.includes("state at the turn's start was not recorded") && !bang.includes("blocks again at each turn end")]);
+        active();
+        prompt(d, "b1", v);
+        const kept = third(tmp);
+        const one = !blocks(stopOf(d, "b1", v));
+        prompt(d, "b1", v);
+        rows.push(["after a block in a turn with no prompt, the next two prompted turns pass on the old work", /^\["[0-9a-f]{8}","[0-9a-f]{8}"\]$/.test(kept ?? "") && one && !blocks(stopOf(d, "b1", v))]);
+        rows.push(["a second turn with no prompt blocks once more", blocks(stopOf(d, "b1", v))]);
+        active();
+        prompt(d, "b1", v);
+        put(d, { [T]: skipped });
+        const o = outOf(stopOf(d, "b1", v));
+        rows.push(["after a block in a turn with no prompt, a new skip in the next prompted turn blocks, and the block names only it", o.includes("adds `it.skip(`") && !o.includes("eslint-disable") && o.includes("Until then it blocks again at each turn end, committed or not.")]);
+      }
+      {
+        // After an Esc (no second stop) the next prompt removes the block's trace: a change made after another Stop
+        // hook's block (I3) still blocks.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        put(d, { "tests/b.test.js": 'it.skip("b", () => {});\n' });
+        const bang = blocks(stopOf(d, "b2", v));
+        const traces = () => readdirSync(tmp).filter((f) => f.startsWith("ensemble-dod-noprompt-")).length;
+        const before = traces();
+        prompt(d, "b2", v);
+        rows.push(["the next prompt removes the trace of a block in a turn with no prompt", before === 1 && traces() === 0]);
+        const clean = !blocks(stopOf(d, "b2", v));
+        put(d, { [T]: skipped });
+        hook(d, { hook_event_name: "Stop", session_id: "b2", stop_hook_active: true }, v);
+        prompt(d, "b2", v);
+        rows.push(["a block in a turn with no prompt, then an Esc: a change made after another Stop hook's block in the next turn still blocks", bang && clean && third(tmp) === undefined && blocks(stopOf(d, "b2", v))]);
+      }
+      {
+        // A red check alone leaves no trace: a skip made in the continuation still blocks in the next turn.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo({ ".claude/commands.json": JSON.stringify({ checks: { bad: ["node", "-e", "process.exit(1)"] } }) });
+        const o = outOf(stopOf(d, "b3", v));
+        put(d, { [T]: skipped });
+        hook(d, { hook_event_name: "Stop", session_id: "b3", stop_hook_active: true }, v);
+        prompt(d, "b3", v);
+        rows.push(["a red check in a turn with no prompt: a skip made in its continuation still blocks in the next turn", o.includes('"decision":"block"') && !o.includes("weakens the tests") && outOf(stopOf(d, "b3", v)).includes("adds `it.skip(`")]);
+      }
+      {
+        // The trace lives for one turn: a second turn with no prompt that blocks on a red check only must not find the
+        // first one's, or the suppression undone and then put back in its continuation would pass without a block.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo({ [X]: "run();\n", ".claude/commands.json": JSON.stringify({ checks: { bad: ["node", "-e", "process.exit(1)"] } }) });
+        const active = () => hook(d, { hook_event_name: "Stop", session_id: "b4", stop_hook_active: true }, v);
+        put(d, { [X]: sup });
+        const first = outOf(stopOf(d, "b4", v)).includes("weakens the tests");
+        active();
+        put(d, { [X]: "run();\n" });
+        const o = outOf(stopOf(d, "b4", v));
+        put(d, { [X]: sup });
+        active();
+        prompt(d, "b4", v);
+        rows.push(["two turns with no prompt, the second red on a check only: the first one's suppression put back in its continuation still blocks in the next turn", first && o.includes('"decision":"block"') && !o.includes("weakens the tests") && outOf(stopOf(d, "b4", v)).includes("eslint-disable")]);
+      }
+      {
+        // Repeats are kept: the same suppression twice has one code, listed once in the block but counted twice.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo({ [X]: "run();\n" });
+        put(d, { [X]: `${sup}${sup}` });
+        const bang = blocks(stopOf(d, "b11", v));
+        prompt(d, "b11", v);
+        rows.push(["after a block in a turn with no prompt, old findings that share a code pass in the next prompted turn", bang && !blocks(stopOf(d, "b11", v))]);
+      }
+      {
+        // A finding that is gone at the next prompt loses its pass: made again after that prompt, it blocks.
+        const off = JSON.stringify({ hooks: { "secret-guard": "off" } });
+        const cases = [
+          ["undone, then made again", (d) => put(d, { [T]: skipped }), (d) => put(d, { [T]: body }), (d) => put(d, { [T]: skipped })],
+          ["committed, then one more like it", (d) => put(d, { [X]: sup }), (d) => commit(d, {}), (d) => put(d, { [X]: `${sup}${sup}` })],
+          ["a switch set back, then lowered again", (d) => put(d, { ".claude/ensemble.json": off }), (d) => put(d, { ".claude/ensemble.json": "{}" }), (d) => put(d, { ".claude/ensemble.json": off })],
+        ];
+        for (const [i, [label, make, clear, again]] of cases.entries()) {
+          const v = { TMPDIR: fresh("dod-base-tmp") };
+          const sid = `b12-${i}`;
+          const d = repo({ [X]: "run();\n", ".claude/ensemble.json": "{}" });
+          make(d);
+          const bang = blocks(stopOf(d, sid, v));
+          clear(d);
+          prompt(d, sid, v);
+          again(d);
+          rows.push([`after a block in a turn with no prompt, a finding ${label} after the next prompt blocks`, bang && blocks(stopOf(d, sid, v))]);
+        }
+      }
+      {
+        // What comes between the block and the next prompt is not let through, and a cut record scan keeps the trace's codes.
+        for (const [sid, label, files, vars, wanted] of [
+          ["b14", "a new untracked test file with a skip made before the next prompt blocks", { "tests/u.test.js": 'it.skip("u", () => {});\n' }, {}, true],
+          ["b15", "one more identical suppression made before the next prompt blocks", { [X]: `${sup}${sup}` }, {}, true],
+          ["b16", "the old work passes when the next prompt's record scan is cut", {}, { ENSEMBLE_DOD_RECORD_MS: "1" }, false],
+        ]) {
+          const v = { TMPDIR: fresh("dod-base-tmp") };
+          const d = repo({ [X]: "run();\n" });
+          put(d, { [X]: sup });
+          const bang = blocks(stopOf(d, sid, v));
+          put(d, files);
+          prompt(d, sid, { ...v, ...vars });
+          rows.push([`after a block in a turn with no prompt, ${label}`, bang && blocks(stopOf(d, sid, v)) === wanted]);
+        }
+      }
+      {
+        // More untracked test files than the read cap: the next record still lists them, so the old work passes for good.
         const [d, v] = turn();
-        const o = outOf(stopOf(d, "nr1", v));
-        rows.push(["#150 a block with no record holds no sentence that the turn's start was not recorded", o.includes('"decision":"block"') && !o.includes("was not recorded")]);
+        big(d);
+        const bang = blocks(stopOf(d, "b13", v));
+        const later = [1, 2, 3].map(() => (prompt(d, "b13", v), blocks(stopOf(d, "b13", v))));
+        rows.push(["after a block in a turn with no prompt, old work beside more than 16 MiB of untracked test files passes in the next three prompted turns", bang && !later.some(Boolean)]);
+      }
+      {
+        // Only what the block named counts as already there. A skip made after it was never named, so it still blocks:
+        // made in the block's continuation, or in a second turn with no prompt that an Esc or an API error ends.
+        for (const [sid, how, end] of [["b7", "in its continuation", (d, v) => hook(d, { hook_event_name: "Stop", session_id: "b7", stop_hook_active: true }, v)], ["b8", "in a second such turn that an Esc ends", () => {}], ["b9", "in a second such turn that an API error ends", (d, v) => hook(d, { hook_event_name: "StopFailure", session_id: "b9" }, v)]]) {
+          const [d, v] = turn();
+          const bang = outOf(stopOf(d, sid, v));
+          if (sid !== "b7") hook(d, { hook_event_name: "Stop", session_id: sid, stop_hook_active: true }, v);
+          put(d, { [T]: skipped });
+          end(d, v);
+          prompt(d, sid, v);
+          const o = outOf(stopOf(d, sid, v));
+          rows.push([`after a block in a turn with no prompt, a skip made ${how} blocks in the next prompted turn, and the block names only it`, bang.includes("eslint-disable") && o.includes("adds `it.skip(`") && !o.includes("eslint-disable")]);
+        }
+      }
+      if (process.platform === "darwin") {
+        // A temp folder that refuses both the rename and the delete (a macOS ACL): the failed write loses no block.
+        const [d, v, tmp] = turn();
+        const acl = (...a) => spawnSync("/bin/chmod", [...a, tmp], { encoding: "utf8" }).status === 0;
+        const set = acl("+a", "everyone deny delete_child,delete");
+        const o = outOf(stopOf(d, "b10", v));
+        const back = acl("-N");
+        rows.push(["a turn with no prompt in a temp folder that refuses the rename and the delete still blocks", set && back && o.includes('"decision":"block"') && o.includes("eslint-disable")]);
+      }
+      {
+        // A prompted turn that ends in a worktree with no record: the marker is there, so it is no turn without a prompt.
+        const tmp = fresh("dod-base-tmp");
+        const v = { TMPDIR: tmp };
+        const d = repo();
+        const W = join(fresh("dod-noprompt-wt"), "w");
+        gitc(d, "worktree", "add", "-q", "--detach", W);
+        prompt(d, "b5", v);
+        put(W, { [T]: skipped });
+        const o = outOf(hook(d, { hook_event_name: "Stop", session_id: "b5", cwd: W }, v, W));
+        rows.push(["a prompted turn that ends in a worktree with no record blocks at each turn end, with no sentence on the turn's start", o.includes("adds `it.skip(`") && o.includes("Until then it blocks again at each turn end, committed or not.") && !o.includes("was not recorded")]);
+      }
+      {
+        // A trace that cannot be written (a folder holds its name): the block promises nothing.
+        const [d, v, tmp] = turn();
+        stopOf(d, "b6", v);
+        const name = readdirSync(tmp).find((f) => f.startsWith("ensemble-dod-noprompt-"));
+        const other = fresh("dod-base-tmp");
+        if (name) mkdirSync(join(other, name));
+        const o = outOf(stopOf(d, "b6", { ...v, TMPDIR: other }));
+        rows.push(["a turn with no prompt whose trace cannot be written says that it blocks again at each turn end", Boolean(name) && o.includes('"decision":"block"') && o.includes("Until then it blocks again at each turn end, committed or not.")]);
       }
     }
     for (const [label, good] of rows) good ? ok(`dod-gate.mjs test-weaken base: ${label}`) : fail(`dod-gate.mjs test-weaken base: ${label}`);

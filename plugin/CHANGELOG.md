@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.4
+
+This release fixes a `dod-gate` block that came back in every turn, and it gives binding rules a home outside memory.
+
+If you update from 0.6.x, read the 0.7.0 section too. It has breaking changes.
+
+`dod-gate`:
+
+- A `!` command can start a turn without a prompt. The gate then blocked on old test weakenings, and it blocked again in every later turn.
+- Now it blocks once in such a turn. The block says that the state at the turn's start was not recorded. Your next prompt in the same worktree records these findings, and they count as already there. A test or check weakened after that block still blocks, unless that is committed before that prompt.
+- After an Esc or a block in a turn that began with a prompt, a turn that a `!` command starts blocks like any other.
+- In a repository with no commit, the findings still block until you acknowledge or commit them. When the next prompt comes from another worktree, they can block until you acknowledge them.
+- One limit: a weakening that Claude makes in such a turn before the block also blocks only once. If Claude also commits it before the turn's end is checked, it does not block at all.
+
+Memory and rules:
+
+- Claude Code 2.1.348 reads `MEMORY.md` as background, not as instructions that bind. The core now says that a binding rule goes into `CLAUDE.md` or `.claude/rules/`.
+- When you state a rule for later sessions, `/ensemble:wrap` can now propose it for a rule file after one session. It quotes your words and writes only after your yes. Other lessons still need two sessions.
+
 ## 0.7.3
 
 This release moves the method text to BMad 7.3. That covers the core, the BMad routing playbook and the BMad text that a hook gives at session start. The hooks otherwise work as in 0.7.2.
